@@ -22,7 +22,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <sys/_types/_ssize_t.h>
 #include <utility>
 #include <vector>
 
@@ -235,7 +234,7 @@ auto LibUsbTransport::enumerate(std::uint16_t vendor_id, std::uint16_t product_i
   ContextPtr const context(raw);
 
   libusb_device** list = nullptr;
-  const ssize_t count = libusb_get_device_list(context.get(), &list);
+  const auto count = libusb_get_device_list(context.get(), &list);
   if (count < 0) {
     return std::unexpected(core::make_libusb_error(SCANNER_STATUS_IO,
                                                    SCANNER_DIAGNOSTIC_LIBUSB_DEVICE_LIST_FAILED,
@@ -279,7 +278,7 @@ auto LibUsbTransport::open(const core::TransportOpenOptions& options) -> core::R
   impl_->pending_read_offset = 0;
 
   libusb_device** list = nullptr;
-  const ssize_t count = libusb_get_device_list(impl_->context.get(), &list);
+  const auto count = libusb_get_device_list(impl_->context.get(), &list);
   if (count < 0) {
     return std::unexpected(core::make_libusb_error(SCANNER_STATUS_IO,
                                                    SCANNER_DIAGNOSTIC_LIBUSB_DEVICE_LIST_FAILED,
