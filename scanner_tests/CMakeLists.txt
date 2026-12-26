@@ -1,6 +1,25 @@
 add_executable(scanner_tests
     src/header_c23.c
     src/test_main.cpp
+    src/test_framework.cpp
+    src/test_fixtures.cpp
+    src/test_numeric.cpp
+    src/test_firmware.cpp
+    src/test_scan_options.cpp
+    src/test_scan_plan.cpp
+    src/test_driver.cpp
+    src/test_image_pixel_transforms.cpp
+    src/test_image_encoding.cpp
+    src/test_image_calibration.cpp
+    src/test_image_enhancements.cpp
+    src/test_image_background.cpp
+    src/test_image_geometry.cpp
+    src/test_gpu_image.cpp
+    src/test_c_api_image.cpp
+    src/test_c_api.cpp
+    src/test_registry.cpp
+    src/test_c_api_diagnostics.cpp
+    src/test_cli.cpp
 )
 target_link_libraries(scanner_tests PRIVATE
     scanner_core
