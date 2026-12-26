@@ -22,17 +22,17 @@ GPU 后端通过 `Backend` 接口分配缓冲、上传与回读数据并执行 c
 
 ## 当前 Metal 实现
 
-Metal 后端使用进程级 `MTLDevice`、命令队列和 compute pipeline 缓存，并以共享存储模式缓冲承载输入、中间结果和输出。每次调用在当前线程编码命令并等待完成，因此调用方的内存生命周期与 CPU 路径一致。
+Metal 后端使用进程级 `MTLDevice`、命令队列和 compute pipeline 缓存，并以共享存储模式缓冲承载输入、中间结果和输出。连续 dispatch 在同一 command buffer 中批量编码；只有主机需要读取结果、写入仍被命令引用的缓冲或没有可复用中间缓冲时才等待完成。被延迟命令引用的缓冲保持有效，已释放缓冲按大小进入调用级缓冲池复用。没有邻域依赖的点处理阶段可同址执行；连续 gamma/色阶与自适应增强阶段先在主机侧合成 LUT，再提交一次整图处理。
 
 着色器源码只有一份：`scanner_core/image/gpu/shaders/image_pipeline.slang`。macOS 构建在配置阶段调用 host `slangc` 生成 MSL，再通过 Xcode Metal 工具链按入口编译并链接为 metallib，最终嵌入为 C++ 字节数组。Slang 仅在构建期使用，运行时不需要源码或外部着色器文件。
 
 | 阶段组 | Metal 路径 | CPU 辅助 |
 | --- | --- | --- |
-| 校准、shading、裁切、缩放、颜色矩阵 | 8/16-bit GPU kernel | 无 |
+| 校准、shading、裁切、缩放、颜色矩阵 | 8/16-bit GPU kernel；shading 表在提交前展开到图像列宽 | 无 |
 | 背景归一化 | 粗块估计、回填、保边细化、前景遮罩与合成 kernel | 无 |
-| 自动曝光、背光校正、色彩恢复、ADE | 受限采样后在 CPU 计算统计量与 LUT，再由 GPU 逐像素应用 | 统计阶段 |
-| 去网纹、除尘、颗粒抑制、gamma、色阶与色彩调整 | 8/16-bit GPU kernel | 无 |
-| USM、灰度转换、有序二值化 | 水平/垂直高斯与逐像素 kernel | 无 |
+| 自动曝光、背光校正、色彩恢复、ADE | 单次受限采样后在 CPU 依次计算统计量与通道 LUT，再合成一次 GPU 应用 | 统计与 LUT 构造 |
+| 去网纹、除尘、颗粒抑制、gamma、色阶与色彩调整 | 8/16-bit GPU kernel；中值滤镜使用整数中值网络，颗粒抑制区分内部与边界 | 无 |
+| USM、灰度转换、有序二值化 | 水平/垂直高斯与逐像素 kernel；常用 7/9 点核使用固定长度入口 | 无 |
 | ICC 配置 | CPU 侧由 lcms2 应用后再上传 GPU | ICC 变换 |
 | Floyd–Steinberg 二值化 | 在管线末端回退 CPU | 误差扩散 |
 

@@ -37,6 +37,14 @@ set(ENTRY_NAMES
     unsharp_horizontal_16
     unsharp_vertical_8
     unsharp_vertical_16
+    unsharp_horizontal_k7_8
+    unsharp_horizontal_k7_16
+    unsharp_horizontal_k9_8
+    unsharp_horizontal_k9_16
+    unsharp_vertical_k7_8
+    unsharp_vertical_k7_16
+    unsharp_vertical_k9_8
+    unsharp_vertical_k9_16
     grayscale_8
     grayscale_16
     binary_ordered_8

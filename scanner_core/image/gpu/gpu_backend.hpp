@@ -47,6 +47,14 @@ enum class Kernel : std::uint8_t {
   unsharp_h16,
   unsharp_v8,
   unsharp_v16,
+  unsharp_h_k7_8,
+  unsharp_h_k7_16,
+  unsharp_h_k9_8,
+  unsharp_h_k9_16,
+  unsharp_v_k7_8,
+  unsharp_v_k7_16,
+  unsharp_v_k9_8,
+  unsharp_v_k9_16,
   grayscale8,
   grayscale16,
   binary8,
@@ -87,6 +95,7 @@ public:
   [[nodiscard]] virtual auto write(Buffer& buffer, std::span<const std::byte> bytes) -> Result<void> = 0;
   [[nodiscard]] virtual auto read(const Buffer& buffer, std::span<std::byte> bytes) -> Result<void> = 0;
   [[nodiscard]] virtual auto dispatch(const Dispatch& dispatch) -> Result<void> = 0;
+  [[nodiscard]] virtual auto flush() -> Result<void> = 0;
 };
 
 [[nodiscard]] auto kernel_entry_name(Kernel kernel) noexcept -> const char*;

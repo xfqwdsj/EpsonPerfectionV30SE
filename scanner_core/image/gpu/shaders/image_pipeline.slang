@@ -16,7 +16,6 @@ struct ShadingParams
     uint width;
     uint height;
     uint channels;
-    uint map_width;
     float strength;
 };
 
@@ -331,11 +330,53 @@ uint clamped_tile_index(float coordinate, uint tile_count)
 }
 
 [ForceInline]
-void sort_values(inout float values[9], uint count)
+void compare_swap_u32(inout uint lhs, inout uint rhs)
+{
+    uint low = min(lhs, rhs);
+    uint high = max(lhs, rhs);
+    lhs = low;
+    rhs = high;
+}
+
+[ForceInline]
+uint median_of_nine_u32(uint v0,
+                        uint v1,
+                        uint v2,
+                        uint v3,
+                        uint v4,
+                        uint v5,
+                        uint v6,
+                        uint v7,
+                        uint v8)
+{
+    compare_swap_u32(v1, v2);
+    compare_swap_u32(v4, v5);
+    compare_swap_u32(v7, v8);
+    compare_swap_u32(v0, v1);
+    compare_swap_u32(v3, v4);
+    compare_swap_u32(v6, v7);
+    compare_swap_u32(v1, v2);
+    compare_swap_u32(v4, v5);
+    compare_swap_u32(v7, v8);
+    compare_swap_u32(v0, v3);
+    compare_swap_u32(v5, v8);
+    compare_swap_u32(v4, v7);
+    compare_swap_u32(v3, v6);
+    compare_swap_u32(v1, v4);
+    compare_swap_u32(v2, v5);
+    compare_swap_u32(v4, v7);
+    compare_swap_u32(v4, v2);
+    compare_swap_u32(v6, v4);
+    compare_swap_u32(v4, v2);
+    return v4;
+}
+
+[ForceInline]
+uint median_of_window_u32(inout uint values[9], uint count)
 {
     for (uint i = 1; i < count; ++i)
     {
-        float key = values[i];
+        uint key = values[i];
         int j = int(i) - 1;
         while (j >= 0 && values[j] > key)
         {
@@ -344,6 +385,7 @@ void sort_values(inout float values[9], uint count)
         }
         values[j + 1] = key;
     }
+    return values[count / 2u];
 }
 
 [shader("compute")]
@@ -988,13 +1030,12 @@ void apply_shading_8(
     uint pixel = tid.x;
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
-    uint mapped_x = (x * params.map_width) / params.width;
-    mapped_x = min(mapped_x, params.map_width - 1u);
+    uint column_base = x * params.channels;
     uint base = pixel * params.channels;
     for (uint c = 0; c < params.channels; ++c)
     {
         float raw16 = float(src[base + c]) * 257.0;
-        uint map_index = mapped_x * params.channels + c;
+        uint map_index = column_base + c;
         float corrected = (raw16 - dark[map_index]) * gain[map_index];
         float blended = raw16 + params.strength * (corrected - raw16);
         uint quantized = quantize_u16_raw(blended);
@@ -1015,13 +1056,12 @@ void apply_shading_16(
     uint pixel = tid.x;
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
-    uint mapped_x = (x * params.map_width) / params.width;
-    mapped_x = min(mapped_x, params.map_width - 1u);
+    uint column_base = x * params.channels;
     uint base = pixel * params.channels;
     for (uint c = 0; c < params.channels; ++c)
     {
         float raw16 = float(src[base + c]);
-        uint map_index = mapped_x * params.channels + c;
+        uint map_index = column_base + c;
         float corrected = (raw16 - dark[map_index]) * gain[map_index];
         float blended = raw16 + params.strength * (corrected - raw16);
         dst[base + c] = uint16_t(quantize_u16_raw(blended));
@@ -1381,26 +1421,46 @@ void descreen_8(
     uint x = pixel % params.width;
     uint y = pixel / params.width;
     uint base = pixel * params.channels;
+    uint row_stride = params.width * params.channels;
     for (uint c = 0; c < params.channels; ++c)
     {
-        float window[9];
-        uint count = 0u;
-        for (int dy = -1; dy <= 1; ++dy)
+        uint index = base + c;
+        uint median_raw;
+        if (x > 0u && y > 0u && x + 1u < params.width && y + 1u < params.height)
         {
-            int sy = int(y) + dy;
-            if (sy < 0 || sy >= int(params.height)) continue;
-            for (int dx = -1; dx <= 1; ++dx)
-            {
-                int sx = int(x) + dx;
-                if (sx < 0 || sx >= int(params.width)) continue;
-                uint index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
-                window[count++] = unit_from_u8(src[index]);
-            }
+            uint channel_stride = params.channels;
+            median_raw = median_of_nine_u32(
+                uint(src[index - row_stride - channel_stride]),
+                uint(src[index - row_stride]),
+                uint(src[index - row_stride + channel_stride]),
+                uint(src[index - channel_stride]),
+                uint(src[index]),
+                uint(src[index + channel_stride]),
+                uint(src[index + row_stride - channel_stride]),
+                uint(src[index + row_stride]),
+                uint(src[index + row_stride + channel_stride]));
         }
-        sort_values(window, count);
-        float center = unit_from_u8(src[base + c]);
-        float median = window[count / 2u];
-        dst[base + c] = quantize_u8(center + params.strength * (median - center));
+        else
+        {
+            uint window[9];
+            uint count = 0u;
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                int sy = int(y) + dy;
+                if (sy < 0 || sy >= int(params.height)) continue;
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    int sx = int(x) + dx;
+                    if (sx < 0 || sx >= int(params.width)) continue;
+                    uint source_index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
+                    window[count++] = uint(src[source_index]);
+                }
+            }
+            median_raw = median_of_window_u32(window, count);
+        }
+        float center = unit_from_u8(src[index]);
+        float median = unit_from_u8(median_raw);
+        dst[index] = quantize_u8(center + params.strength * (median - center));
     }
 }
 
@@ -1417,27 +1477,59 @@ void descreen_16(
     uint x = pixel % params.width;
     uint y = pixel / params.width;
     uint base = pixel * params.channels;
+    uint row_stride = params.width * params.channels;
     for (uint c = 0; c < params.channels; ++c)
     {
-        float window[9];
-        uint count = 0u;
-        for (int dy = -1; dy <= 1; ++dy)
+        uint index = base + c;
+        uint median_raw;
+        if (x > 0u && y > 0u && x + 1u < params.width && y + 1u < params.height)
         {
-            int sy = int(y) + dy;
-            if (sy < 0 || sy >= int(params.height)) continue;
-            for (int dx = -1; dx <= 1; ++dx)
-            {
-                int sx = int(x) + dx;
-                if (sx < 0 || sx >= int(params.width)) continue;
-                uint index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
-                window[count++] = unit_from_u16(src[index]);
-            }
+            uint channel_stride = params.channels;
+            median_raw = median_of_nine_u32(
+                uint(src[index - row_stride - channel_stride]),
+                uint(src[index - row_stride]),
+                uint(src[index - row_stride + channel_stride]),
+                uint(src[index - channel_stride]),
+                uint(src[index]),
+                uint(src[index + channel_stride]),
+                uint(src[index + row_stride - channel_stride]),
+                uint(src[index + row_stride]),
+                uint(src[index + row_stride + channel_stride]));
         }
-        sort_values(window, count);
-        float center = unit_from_u16(src[base + c]);
-        float median = window[count / 2u];
-        dst[base + c] = quantize_u16(center + params.strength * (median - center));
+        else
+        {
+            uint window[9];
+            uint count = 0u;
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                int sy = int(y) + dy;
+                if (sy < 0 || sy >= int(params.height)) continue;
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    int sx = int(x) + dx;
+                    if (sx < 0 || sx >= int(params.width)) continue;
+                    uint source_index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
+                    window[count++] = uint(src[source_index]);
+                }
+            }
+            median_raw = median_of_window_u32(window, count);
+        }
+        float center = unit_from_u16(src[index]);
+        float median = unit_from_u16(median_raw);
+        dst[index] = quantize_u16(center + params.strength * (median - center));
     }
+}
+
+[ForceInline]
+void accumulate_grain(float neighbor,
+                      float center,
+                      inout float weighted_sum,
+                      inout float weight_total)
+{
+    float difference = (neighbor - center) / 0.08;
+    float weight = 1.0 / (1.0 + difference * difference);
+    weighted_sum += weight * neighbor;
+    weight_total += weight;
 }
 
 [shader("compute")]
@@ -1453,29 +1545,43 @@ void grain_8(
     uint x = pixel % params.width;
     uint y = pixel / params.width;
     uint base = pixel * params.channels;
+    uint row_stride = params.width * params.channels;
     for (uint c = 0; c < params.channels; ++c)
     {
-        float center = unit_from_u8(src[base + c]);
+        uint index = base + c;
+        float center = unit_from_u8(src[index]);
         float weighted_sum = 0.0;
         float weight_total = 0.0;
-        for (int dy = -1; dy <= 1; ++dy)
+        if (x > 0u && y > 0u && x + 1u < params.width && y + 1u < params.height)
         {
-            int sy = int(y) + dy;
-            if (sy < 0 || sy >= int(params.height)) continue;
-            for (int dx = -1; dx <= 1; ++dx)
+            uint channel_stride = params.channels;
+            accumulate_grain(unit_from_u8(src[index - row_stride - channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u8(src[index - row_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u8(src[index - row_stride + channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u8(src[index - channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u8(src[index]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u8(src[index + channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u8(src[index + row_stride - channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u8(src[index + row_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u8(src[index + row_stride + channel_stride]), center, weighted_sum, weight_total);
+        }
+        else
+        {
+            for (int dy = -1; dy <= 1; ++dy)
             {
-                int sx = int(x) + dx;
-                if (sx < 0 || sx >= int(params.width)) continue;
-                uint index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
-                float neighbor = unit_from_u8(src[index]);
-                float difference = (neighbor - center) / 0.08;
-                float weight = 1.0 / (1.0 + difference * difference);
-                weighted_sum += weight * neighbor;
-                weight_total += weight;
+                int sy = int(y) + dy;
+                if (sy < 0 || sy >= int(params.height)) continue;
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    int sx = int(x) + dx;
+                    if (sx < 0 || sx >= int(params.width)) continue;
+                    uint source_index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
+                    accumulate_grain(unit_from_u8(src[source_index]), center, weighted_sum, weight_total);
+                }
             }
         }
         float filtered = weighted_sum / weight_total;
-        dst[base + c] = quantize_u8(center + params.strength * (filtered - center));
+        dst[index] = quantize_u8(center + params.strength * (filtered - center));
     }
 }
 
@@ -1492,29 +1598,43 @@ void grain_16(
     uint x = pixel % params.width;
     uint y = pixel / params.width;
     uint base = pixel * params.channels;
+    uint row_stride = params.width * params.channels;
     for (uint c = 0; c < params.channels; ++c)
     {
-        float center = unit_from_u16(src[base + c]);
+        uint index = base + c;
+        float center = unit_from_u16(src[index]);
         float weighted_sum = 0.0;
         float weight_total = 0.0;
-        for (int dy = -1; dy <= 1; ++dy)
+        if (x > 0u && y > 0u && x + 1u < params.width && y + 1u < params.height)
         {
-            int sy = int(y) + dy;
-            if (sy < 0 || sy >= int(params.height)) continue;
-            for (int dx = -1; dx <= 1; ++dx)
+            uint channel_stride = params.channels;
+            accumulate_grain(unit_from_u16(src[index - row_stride - channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u16(src[index - row_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u16(src[index - row_stride + channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u16(src[index - channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u16(src[index]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u16(src[index + channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u16(src[index + row_stride - channel_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u16(src[index + row_stride]), center, weighted_sum, weight_total);
+            accumulate_grain(unit_from_u16(src[index + row_stride + channel_stride]), center, weighted_sum, weight_total);
+        }
+        else
+        {
+            for (int dy = -1; dy <= 1; ++dy)
             {
-                int sx = int(x) + dx;
-                if (sx < 0 || sx >= int(params.width)) continue;
-                uint index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
-                float neighbor = unit_from_u16(src[index]);
-                float difference = (neighbor - center) / 0.08;
-                float weight = 1.0 / (1.0 + difference * difference);
-                weighted_sum += weight * neighbor;
-                weight_total += weight;
+                int sy = int(y) + dy;
+                if (sy < 0 || sy >= int(params.height)) continue;
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    int sx = int(x) + dx;
+                    if (sx < 0 || sx >= int(params.width)) continue;
+                    uint source_index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
+                    accumulate_grain(unit_from_u16(src[source_index]), center, weighted_sum, weight_total);
+                }
             }
         }
         float filtered = weighted_sum / weight_total;
-        dst[base + c] = quantize_u16(center + params.strength * (filtered - center));
+        dst[index] = quantize_u16(center + params.strength * (filtered - center));
     }
 }
 
@@ -1531,32 +1651,52 @@ void dust_8(
     uint x = pixel % params.width;
     uint y = pixel / params.width;
     uint base = pixel * params.channels;
+    uint row_stride = params.width * params.channels;
     float threshold = 0.18 - 0.12 * params.strength;
     for (uint c = 0; c < params.channels; ++c)
     {
-        float window[9];
-        uint count = 0u;
-        for (int dy = -1; dy <= 1; ++dy)
+        uint index = base + c;
+        uint median_raw;
+        if (x > 0u && y > 0u && x + 1u < params.width && y + 1u < params.height)
         {
-            int sy = int(y) + dy;
-            if (sy < 0 || sy >= int(params.height)) continue;
-            for (int dx = -1; dx <= 1; ++dx)
-            {
-                int sx = int(x) + dx;
-                if (sx < 0 || sx >= int(params.width)) continue;
-                uint index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
-                window[count++] = unit_from_u8(src[index]);
-            }
+            uint channel_stride = params.channels;
+            median_raw = median_of_nine_u32(
+                uint(src[index - row_stride - channel_stride]),
+                uint(src[index - row_stride]),
+                uint(src[index - row_stride + channel_stride]),
+                uint(src[index - channel_stride]),
+                uint(src[index]),
+                uint(src[index + channel_stride]),
+                uint(src[index + row_stride - channel_stride]),
+                uint(src[index + row_stride]),
+                uint(src[index + row_stride + channel_stride]));
         }
-        sort_values(window, count);
-        float center = unit_from_u8(src[base + c]);
-        float median = window[count / 2u];
+        else
+        {
+            uint window[9];
+            uint count = 0u;
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                int sy = int(y) + dy;
+                if (sy < 0 || sy >= int(params.height)) continue;
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    int sx = int(x) + dx;
+                    if (sx < 0 || sx >= int(params.width)) continue;
+                    uint source_index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
+                    window[count++] = uint(src[source_index]);
+                }
+            }
+            median_raw = median_of_window_u32(window, count);
+        }
+        float center = unit_from_u8(src[index]);
+        float median = unit_from_u8(median_raw);
         float output = center;
         if (abs(center - median) > threshold)
         {
             output = center + params.strength * (median - center);
         }
-        dst[base + c] = quantize_u8(output);
+        dst[index] = quantize_u8(output);
     }
 }
 
@@ -1573,32 +1713,52 @@ void dust_16(
     uint x = pixel % params.width;
     uint y = pixel / params.width;
     uint base = pixel * params.channels;
+    uint row_stride = params.width * params.channels;
     float threshold = 0.18 - 0.12 * params.strength;
     for (uint c = 0; c < params.channels; ++c)
     {
-        float window[9];
-        uint count = 0u;
-        for (int dy = -1; dy <= 1; ++dy)
+        uint index = base + c;
+        uint median_raw;
+        if (x > 0u && y > 0u && x + 1u < params.width && y + 1u < params.height)
         {
-            int sy = int(y) + dy;
-            if (sy < 0 || sy >= int(params.height)) continue;
-            for (int dx = -1; dx <= 1; ++dx)
-            {
-                int sx = int(x) + dx;
-                if (sx < 0 || sx >= int(params.width)) continue;
-                uint index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
-                window[count++] = unit_from_u16(src[index]);
-            }
+            uint channel_stride = params.channels;
+            median_raw = median_of_nine_u32(
+                uint(src[index - row_stride - channel_stride]),
+                uint(src[index - row_stride]),
+                uint(src[index - row_stride + channel_stride]),
+                uint(src[index - channel_stride]),
+                uint(src[index]),
+                uint(src[index + channel_stride]),
+                uint(src[index + row_stride - channel_stride]),
+                uint(src[index + row_stride]),
+                uint(src[index + row_stride + channel_stride]));
         }
-        sort_values(window, count);
-        float center = unit_from_u16(src[base + c]);
-        float median = window[count / 2u];
+        else
+        {
+            uint window[9];
+            uint count = 0u;
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                int sy = int(y) + dy;
+                if (sy < 0 || sy >= int(params.height)) continue;
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    int sx = int(x) + dx;
+                    if (sx < 0 || sx >= int(params.width)) continue;
+                    uint source_index = (uint(sy) * params.width + uint(sx)) * params.channels + c;
+                    window[count++] = uint(src[source_index]);
+                }
+            }
+            median_raw = median_of_window_u32(window, count);
+        }
+        float center = unit_from_u16(src[index]);
+        float median = unit_from_u16(median_raw);
         float output = center;
         if (abs(center - median) > threshold)
         {
             output = center + params.strength * (median - center);
         }
-        dst[base + c] = quantize_u16(output);
+        dst[index] = quantize_u16(output);
     }
 }
 
@@ -1706,6 +1866,230 @@ void unsharp_vertical_16(
         for (uint k = 0; k < params.kernel_size; ++k)
         {
             int source_y = clamp(int(y) + int(k) - int(params.half_extent), 0, int(params.height - 1u));
+            uint index = (uint(source_y) * params.width + x) * params.channels + c;
+            blurred += kernel[k] * horizontal[index];
+        }
+        float center = unit_from_u16(src[base + c]);
+        dst[base + c] = quantize_u16(center + params.amount * (center - blurred));
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void unsharp_horizontal_k7_8(
+    ConstantBuffer<UnsharpHorizontalParams> params,
+    StructuredBuffer<uint8_t> src,
+    RWStructuredBuffer<float> horizontal,
+    StructuredBuffer<float> kernel,
+    uint3 tid : SV_DispatchThreadID)
+{
+    uint pixel = tid.x;
+    if (pixel >= params.width * params.height) return;
+    uint x = pixel % params.width;
+    uint y = pixel / params.width;
+    uint base = pixel * params.channels;
+    for (uint c = 0; c < params.channels; ++c)
+    {
+        float sum = 0.0;
+        for (uint k = 0; k < 7u; ++k)
+        {
+            int source_x = clamp(int(x) + int(k) - 3, 0, int(params.width - 1u));
+            uint index = (y * params.width + uint(source_x)) * params.channels + c;
+            sum += kernel[k] * unit_from_u8(src[index]);
+        }
+        horizontal[base + c] = sum;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void unsharp_horizontal_k7_16(
+    ConstantBuffer<UnsharpHorizontalParams> params,
+    StructuredBuffer<uint16_t> src,
+    RWStructuredBuffer<float> horizontal,
+    StructuredBuffer<float> kernel,
+    uint3 tid : SV_DispatchThreadID)
+{
+    uint pixel = tid.x;
+    if (pixel >= params.width * params.height) return;
+    uint x = pixel % params.width;
+    uint y = pixel / params.width;
+    uint base = pixel * params.channels;
+    for (uint c = 0; c < params.channels; ++c)
+    {
+        float sum = 0.0;
+        for (uint k = 0; k < 7u; ++k)
+        {
+            int source_x = clamp(int(x) + int(k) - 3, 0, int(params.width - 1u));
+            uint index = (y * params.width + uint(source_x)) * params.channels + c;
+            sum += kernel[k] * unit_from_u16(src[index]);
+        }
+        horizontal[base + c] = sum;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void unsharp_horizontal_k9_8(
+    ConstantBuffer<UnsharpHorizontalParams> params,
+    StructuredBuffer<uint8_t> src,
+    RWStructuredBuffer<float> horizontal,
+    StructuredBuffer<float> kernel,
+    uint3 tid : SV_DispatchThreadID)
+{
+    uint pixel = tid.x;
+    if (pixel >= params.width * params.height) return;
+    uint x = pixel % params.width;
+    uint y = pixel / params.width;
+    uint base = pixel * params.channels;
+    for (uint c = 0; c < params.channels; ++c)
+    {
+        float sum = 0.0;
+        for (uint k = 0; k < 9u; ++k)
+        {
+            int source_x = clamp(int(x) + int(k) - 4, 0, int(params.width - 1u));
+            uint index = (y * params.width + uint(source_x)) * params.channels + c;
+            sum += kernel[k] * unit_from_u8(src[index]);
+        }
+        horizontal[base + c] = sum;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void unsharp_horizontal_k9_16(
+    ConstantBuffer<UnsharpHorizontalParams> params,
+    StructuredBuffer<uint16_t> src,
+    RWStructuredBuffer<float> horizontal,
+    StructuredBuffer<float> kernel,
+    uint3 tid : SV_DispatchThreadID)
+{
+    uint pixel = tid.x;
+    if (pixel >= params.width * params.height) return;
+    uint x = pixel % params.width;
+    uint y = pixel / params.width;
+    uint base = pixel * params.channels;
+    for (uint c = 0; c < params.channels; ++c)
+    {
+        float sum = 0.0;
+        for (uint k = 0; k < 9u; ++k)
+        {
+            int source_x = clamp(int(x) + int(k) - 4, 0, int(params.width - 1u));
+            uint index = (y * params.width + uint(source_x)) * params.channels + c;
+            sum += kernel[k] * unit_from_u16(src[index]);
+        }
+        horizontal[base + c] = sum;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void unsharp_vertical_k7_8(
+    ConstantBuffer<UnsharpVerticalParams> params,
+    StructuredBuffer<uint8_t> src,
+    StructuredBuffer<float> horizontal,
+    RWStructuredBuffer<uint8_t> dst,
+    StructuredBuffer<float> kernel,
+    uint3 tid : SV_DispatchThreadID)
+{
+    uint pixel = tid.x;
+    if (pixel >= params.width * params.height) return;
+    uint x = pixel % params.width;
+    uint y = pixel / params.width;
+    uint base = pixel * params.channels;
+    for (uint c = 0; c < params.channels; ++c)
+    {
+        float blurred = 0.0;
+        for (uint k = 0; k < 7u; ++k)
+        {
+            int source_y = clamp(int(y) + int(k) - 3, 0, int(params.height - 1u));
+            uint index = (uint(source_y) * params.width + x) * params.channels + c;
+            blurred += kernel[k] * horizontal[index];
+        }
+        float center = unit_from_u8(src[base + c]);
+        dst[base + c] = quantize_u8(center + params.amount * (center - blurred));
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void unsharp_vertical_k7_16(
+    ConstantBuffer<UnsharpVerticalParams> params,
+    StructuredBuffer<uint16_t> src,
+    StructuredBuffer<float> horizontal,
+    RWStructuredBuffer<uint16_t> dst,
+    StructuredBuffer<float> kernel,
+    uint3 tid : SV_DispatchThreadID)
+{
+    uint pixel = tid.x;
+    if (pixel >= params.width * params.height) return;
+    uint x = pixel % params.width;
+    uint y = pixel / params.width;
+    uint base = pixel * params.channels;
+    for (uint c = 0; c < params.channels; ++c)
+    {
+        float blurred = 0.0;
+        for (uint k = 0; k < 7u; ++k)
+        {
+            int source_y = clamp(int(y) + int(k) - 3, 0, int(params.height - 1u));
+            uint index = (uint(source_y) * params.width + x) * params.channels + c;
+            blurred += kernel[k] * horizontal[index];
+        }
+        float center = unit_from_u16(src[base + c]);
+        dst[base + c] = quantize_u16(center + params.amount * (center - blurred));
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void unsharp_vertical_k9_8(
+    ConstantBuffer<UnsharpVerticalParams> params,
+    StructuredBuffer<uint8_t> src,
+    StructuredBuffer<float> horizontal,
+    RWStructuredBuffer<uint8_t> dst,
+    StructuredBuffer<float> kernel,
+    uint3 tid : SV_DispatchThreadID)
+{
+    uint pixel = tid.x;
+    if (pixel >= params.width * params.height) return;
+    uint x = pixel % params.width;
+    uint y = pixel / params.width;
+    uint base = pixel * params.channels;
+    for (uint c = 0; c < params.channels; ++c)
+    {
+        float blurred = 0.0;
+        for (uint k = 0; k < 9u; ++k)
+        {
+            int source_y = clamp(int(y) + int(k) - 4, 0, int(params.height - 1u));
+            uint index = (uint(source_y) * params.width + x) * params.channels + c;
+            blurred += kernel[k] * horizontal[index];
+        }
+        float center = unit_from_u8(src[base + c]);
+        dst[base + c] = quantize_u8(center + params.amount * (center - blurred));
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void unsharp_vertical_k9_16(
+    ConstantBuffer<UnsharpVerticalParams> params,
+    StructuredBuffer<uint16_t> src,
+    StructuredBuffer<float> horizontal,
+    RWStructuredBuffer<uint16_t> dst,
+    StructuredBuffer<float> kernel,
+    uint3 tid : SV_DispatchThreadID)
+{
+    uint pixel = tid.x;
+    if (pixel >= params.width * params.height) return;
+    uint x = pixel % params.width;
+    uint y = pixel / params.width;
+    uint base = pixel * params.channels;
+    for (uint c = 0; c < params.channels; ++c)
+    {
+        float blurred = 0.0;
+        for (uint k = 0; k < 9u; ++k)
+        {
+            int source_y = clamp(int(y) + int(k) - 4, 0, int(params.height - 1u));
             uint index = (uint(source_y) * params.width + x) * params.channels + c;
             blurred += kernel[k] * horizontal[index];
         }

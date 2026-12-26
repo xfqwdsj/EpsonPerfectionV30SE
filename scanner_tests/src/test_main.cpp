@@ -3084,6 +3084,12 @@ void test_gpu_image_pipeline() {
   PipelineOptions sharpen;
   sharpen.unsharp_amount = 0.8;
   sharpen.unsharp_radius = 1.3;
+  PipelineOptions sharpen_k7;
+  sharpen_k7.unsharp_amount = 0.8;
+  sharpen_k7.unsharp_radius = 1.0;
+  PipelineOptions sharpen_generic;
+  sharpen_generic.unsharp_amount = 0.6;
+  sharpen_generic.unsharp_radius = 0.5;
 
   PipelineOptions grayscale;
   grayscale.output_color_mode = ColorMode::grayscale;
@@ -3183,6 +3189,25 @@ void test_gpu_image_pipeline() {
   verify_metal(inputs.at(1), sharpen, 16, "rgb16 unsharp");
   verify_metal(inputs.at(2), sharpen, 4, "gray8 unsharp");
   verify_metal(inputs.at(3), sharpen, 16, "gray16 unsharp");
+  verify_metal(inputs.at(0), sharpen_k7, 4, "rgb8 unsharp k7");
+  verify_metal(inputs.at(1), sharpen_k7, 16, "rgb16 unsharp k7");
+  verify_metal(inputs.at(2), sharpen_k7, 4, "gray8 unsharp k7");
+  verify_metal(inputs.at(3), sharpen_k7, 16, "gray16 unsharp k7");
+  verify_metal(inputs.at(0), sharpen_generic, 4, "rgb8 unsharp generic kernel");
+  verify_metal(inputs.at(1), sharpen_generic, 16, "rgb16 unsharp generic kernel");
+
+  const auto edge_rgb8 = make_gpu_test_image(1, 1, PixelFormat::rgb8);
+  const auto edge_rgb16 = make_gpu_test_image(2, 3, PixelFormat::rgb16);
+  const auto edge_gray8 = make_gpu_test_image(1, 4, PixelFormat::gray8);
+  const auto edge_gray16 = make_gpu_test_image(4, 1, PixelFormat::gray16);
+  verify_metal(edge_rgb8, enhancements, 16, "1x1 rgb8 enhancement boundaries");
+  verify_metal(edge_rgb16, enhancements, 16, "2x3 rgb16 enhancement boundaries");
+  verify_metal(edge_gray8, enhancements, 4, "1x4 gray8 enhancement boundaries");
+  verify_metal(edge_gray16, enhancements, 16, "4x1 gray16 enhancement boundaries");
+  verify_metal(edge_rgb8, sharpen_k7, 4, "1x1 rgb8 unsharp k7");
+  verify_metal(edge_rgb16, sharpen_k7, 16, "2x3 rgb16 unsharp k7");
+  verify_metal(edge_gray8, sharpen_generic, 4, "1x4 gray8 unsharp generic kernel");
+  verify_metal(edge_gray16, sharpen_generic, 16, "4x1 gray16 unsharp generic kernel");
 
   verify_metal(inputs.at(0), grayscale, 0, "rgb8 grayscale");
   verify_metal(inputs.at(1), grayscale, 0, "rgb16 grayscale");

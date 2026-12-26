@@ -18,6 +18,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -37,6 +38,8 @@ constexpr std::uint32_t kMaxGpuDimension =
 constexpr std::uint64_t kMaxGpuTileCount =
   std::min<std::uint64_t>(std::numeric_limits<std::uint32_t>::max() / 4U,
                           std::numeric_limits<std::size_t>::max() / (4U * sizeof(float)));
+constexpr std::size_t kUnsharpKernelSizeSeven = 7U;
+constexpr std::size_t kUnsharpKernelSizeNine = 9U;
 
 using detail::kBackgroundNormalizationTarget;
 
@@ -52,7 +55,6 @@ struct ShadingParams {
   std::uint32_t width;
   std::uint32_t height;
   std::uint32_t channels;
-  std::uint32_t map_width;
   float strength;
 };
 
@@ -418,6 +420,87 @@ template <typename Params>
   return backend.dispatch(dispatch);
 }
 
+template <typename T> struct HostLut {
+  std::uint32_t table_count{1U};
+  std::uint32_t table_size{};
+  std::vector<T> values;
+};
+
+template <typename T> [[nodiscard]] constexpr auto lut_table_size() noexcept -> std::uint32_t {
+  if constexpr (std::is_same_v<T, std::uint8_t>) {
+    return detail::kU8ValueCount;
+  } else {
+    return detail::kU16ValueCount;
+  }
+}
+
+template <typename T, typename Formula>
+[[nodiscard]] auto build_unit_lut(const std::uint32_t table_count, const Formula& formula) -> HostLut<T> {
+  constexpr std::uint32_t table_size = lut_table_size<T>();
+  constexpr double maximum = std::is_same_v<T, std::uint8_t> ? detail::kU8MaxReal : detail::kU16MaxReal;
+  HostLut<T> lut{
+    .table_count = table_count,
+    .table_size = table_size,
+    .values = std::vector<T>(static_cast<std::size_t>(table_count) * table_size),
+  };
+  for (std::uint32_t c = 0; c < table_count; ++c) {
+    for (std::uint32_t raw = 0; raw < table_size; ++raw) {
+      const double unit = static_cast<double>(raw) / maximum;
+      const double output = formula(c, raw, unit) * maximum;
+      if constexpr (std::is_same_v<T, std::uint8_t>) {
+        lut.values.at((static_cast<std::size_t>(c) * table_size) + raw) = clamp_u8_double(output);
+      } else {
+        lut.values.at((static_cast<std::size_t>(c) * table_size) + raw) = clamp_u16_double(output);
+      }
+    }
+  }
+  return lut;
+}
+
+template <typename T> [[nodiscard]] auto identity_lut() -> HostLut<T> {
+  constexpr std::uint32_t table_size = lut_table_size<T>();
+  HostLut<T> lut{
+    .table_count = 1U,
+    .table_size = table_size,
+    .values = std::vector<T>(table_size),
+  };
+  for (std::uint32_t raw = 0; raw < table_size; ++raw) {
+    lut.values.at(raw) = static_cast<T>(raw);
+  }
+  return lut;
+}
+
+template <typename T> void compose_lut(HostLut<T>& destination, const HostLut<T>& next) {
+  const std::uint32_t table_size = destination.table_size;
+  if (destination.table_count == 1U && next.table_count == 1U) {
+    for (std::uint32_t raw = 0; raw < table_size; ++raw) {
+      destination.values.at(raw) = next.values.at(destination.values.at(raw));
+    }
+    return;
+  }
+  if (destination.table_count == 1U) {
+    std::vector<T> composed(static_cast<std::size_t>(next.table_count) * table_size);
+    for (std::uint32_t c = 0; c < next.table_count; ++c) {
+      for (std::uint32_t raw = 0; raw < table_size; ++raw) {
+        const T intermediate = destination.values.at(raw);
+        composed.at((static_cast<std::size_t>(c) * table_size) + raw) =
+          next.values.at((static_cast<std::size_t>(c) * table_size) + intermediate);
+      }
+    }
+    destination.table_count = next.table_count;
+    destination.values = std::move(composed);
+    return;
+  }
+  for (std::uint32_t c = 0; c < destination.table_count; ++c) {
+    const std::uint32_t next_table = next.table_count == 1U ? 0U : c;
+    for (std::uint32_t raw = 0; raw < table_size; ++raw) {
+      const std::size_t index = (static_cast<std::size_t>(c) * table_size) + raw;
+      destination.values.at(index) =
+        next.values.at((static_cast<std::size_t>(next_table) * table_size) + destination.values.at(index));
+    }
+  }
+}
+
 template <typename T>
 [[nodiscard]] auto apply_lut_typed(Backend& backend,
                                    GpuImage& image,
@@ -427,10 +510,6 @@ template <typename T>
   auto lut_buffer = upload_typed(backend, lut);
   if (!lut_buffer) {
     return std::unexpected(lut_buffer.error());
-  }
-  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
-  if (!destination) {
-    return std::unexpected(destination.error());
   }
   const LutParams params{
     .width = image.width,
@@ -444,52 +523,47 @@ template <typename T>
                                     kernel,
                                     static_cast<std::uint64_t>(image.width) * image.height,
                                     params,
-                                    {image.storage.get(), destination->storage.get(), lut_buffer->get()});
+                                    {image.storage.get(), image.storage.get(), lut_buffer->get()});
       !result) {
     return result;
   }
-  image = std::move(*destination);
   return {};
 }
 
-template <typename Formula>
-[[nodiscard]] auto apply_unit_lut(Backend& backend,
-                                  GpuImage& image,
-                                  const std::uint32_t table_count,
-                                  const bool per_channel,
-                                  const Formula& formula) -> Result<void> {
-  if (is_16_format(image.format)) {
-    constexpr std::uint32_t table_size = 65536;
-    std::vector<std::uint16_t> lut(static_cast<std::size_t>(table_count) * table_size);
-    auto lut_output = lut.begin();
-    for (std::uint32_t c = 0; c < table_count; ++c) {
-      for (std::uint32_t raw = 0; raw < table_size; ++raw) {
-        const double unit = static_cast<double>(raw) / detail::kU16MaxReal;
-        *lut_output++ = clamp_u16_double(formula(c, raw, unit, detail::kU16MaxReal));
-      }
-    }
-    return apply_lut_typed<std::uint16_t>(
-      backend, image, std::span<const std::uint16_t>(lut), table_size, per_channel);
-  }
+template <typename T>
+[[nodiscard]] auto apply_host_lut(Backend& backend, GpuImage& image, const HostLut<T>& lut) -> Result<void> {
+  return apply_lut_typed(
+    backend, image, std::span<const T>(lut.values), lut.table_size, lut.table_count > 1U);
+}
 
-  constexpr std::uint32_t table_size = 256;
-  std::vector<std::uint8_t> lut(static_cast<std::size_t>(table_count) * table_size);
-  auto lut_output = lut.begin();
-  for (std::uint32_t c = 0; c < table_count; ++c) {
-    for (std::uint32_t raw = 0; raw < table_size; ++raw) {
-      const double unit = static_cast<double>(raw) / 255.0;
-      *lut_output++ = clamp_u8_double(formula(c, raw, unit, detail::kU8MaxReal));
-    }
+template <typename Formula>
+[[nodiscard]] auto
+apply_unit_lut(Backend& backend, GpuImage& image, const std::uint32_t table_count, const Formula& formula)
+  -> Result<void> {
+  if (is_16_format(image.format)) {
+    return apply_host_lut(backend, image, build_unit_lut<std::uint16_t>(table_count, formula));
   }
-  return apply_lut_typed<std::uint8_t>(
-    backend, image, std::span<const std::uint8_t>(lut), table_size, per_channel);
+  return apply_host_lut(backend, image, build_unit_lut<std::uint8_t>(table_count, formula));
 }
 
 [[nodiscard]] auto
-apply_shading_stage(Backend& backend, GpuImage& image, const ShadingMap& shading, const double strength)
+apply_shading_stage(Backend& backend, const GpuImage& image, const ShadingMap& shading, const double strength)
   -> Result<void> {
-  std::vector<float> dark(shading.dark.begin(), shading.dark.end());
-  std::vector<float> gain(shading.gain.begin(), shading.gain.end());
+  const std::uint32_t channel_count = channels(image.format);
+  const std::size_t row_samples = static_cast<std::size_t>(image.width) * channel_count;
+  std::vector<float> dark(row_samples);
+  std::vector<float> gain(row_samples);
+  for (std::uint32_t x = 0; x < image.width; ++x) {
+    const std::uint64_t mapped = static_cast<std::uint64_t>(x) * shading.width / image.width;
+    const auto map_x = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(mapped, static_cast<std::uint64_t>(shading.width - 1U)));
+    const std::size_t row_base = static_cast<std::size_t>(x) * channel_count;
+    const std::size_t map_base = static_cast<std::size_t>(map_x) * channel_count;
+    for (std::uint32_t c = 0; c < channel_count; ++c) {
+      dark.at(row_base + c) = static_cast<float>(shading.dark.at(map_base + c));
+      gain.at(row_base + c) = static_cast<float>(shading.gain.at(map_base + c));
+    }
+  }
   auto dark_buffer = upload_typed(backend, std::span<const float>(dark));
   auto gain_buffer = upload_typed(backend, std::span<const float>(gain));
   if (!dark_buffer) {
@@ -498,28 +572,22 @@ apply_shading_stage(Backend& backend, GpuImage& image, const ShadingMap& shading
   if (!gain_buffer) {
     return std::unexpected(gain_buffer.error());
   }
-  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
-  if (!destination) {
-    return std::unexpected(destination.error());
-  }
   const ShadingParams params{
     .width = image.width,
     .height = image.height,
-    .channels = channels(image.format),
-    .map_width = shading.width,
+    .channels = channel_count,
     .strength = static_cast<float>(strength),
   };
   const Kernel kernel = is_16_format(image.format) ? Kernel::shading16 : Kernel::shading8;
-  if (auto result = dispatch_kernel(
-        backend,
-        kernel,
-        static_cast<std::uint64_t>(image.width) * image.height,
-        params,
-        {image.storage.get(), destination->storage.get(), dark_buffer->get(), gain_buffer->get()});
+  if (auto result =
+        dispatch_kernel(backend,
+                        kernel,
+                        static_cast<std::uint64_t>(image.width) * image.height,
+                        params,
+                        {image.storage.get(), image.storage.get(), dark_buffer->get(), gain_buffer->get()});
       !result) {
     return result;
   }
-  image = std::move(*destination);
   return {};
 }
 
@@ -789,12 +857,8 @@ apply_shading_stage(Backend& backend, GpuImage& image, const ShadingMap& shading
   return {};
 }
 
-[[nodiscard]] auto apply_color_matrix_stage(Backend& backend, GpuImage& image, const ColorMatrix& matrix)
-  -> Result<void> {
-  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
-  if (!destination) {
-    return std::unexpected(destination.error());
-  }
+[[nodiscard]] auto
+apply_color_matrix_stage(Backend& backend, const GpuImage& image, const ColorMatrix& matrix) -> Result<void> {
   const auto& [c00, c01, c02, c10, c11, c12, c20, c21, c22] = matrix.coefficients;
   const ColorMatrixParams params{
     .width = image.width,
@@ -814,21 +878,16 @@ apply_shading_stage(Backend& backend, GpuImage& image, const ShadingMap& shading
                                     kernel,
                                     static_cast<std::uint64_t>(image.width) * image.height,
                                     params,
-                                    {image.storage.get(), destination->storage.get()});
+                                    {image.storage.get(), image.storage.get()});
       !result) {
     return result;
   }
-  image = std::move(*destination);
   return {};
 }
 
 [[nodiscard]] auto apply_color_adjustments_stage(Backend& backend,
-                                                 GpuImage& image,
+                                                 const GpuImage& image,
                                                  const ColorAdjustments& adjustments) -> Result<void> {
-  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
-  if (!destination) {
-    return std::unexpected(destination.error());
-  }
   const auto& [balance_r, balance_g, balance_b] = adjustments.color_balance;
   const ColorAdjustmentParams params{
     .width = image.width,
@@ -846,11 +905,10 @@ apply_shading_stage(Backend& backend, GpuImage& image, const ShadingMap& shading
                                     kernel,
                                     static_cast<std::uint64_t>(image.width) * image.height,
                                     params,
-                                    {image.storage.get(), destination->storage.get()});
+                                    {image.storage.get(), image.storage.get()});
       !result) {
     return result;
   }
-  image = std::move(*destination);
   return {};
 }
 
@@ -916,103 +974,68 @@ struct SamplePlan {
   return (detail::kRec709LumaRed * r) + (detail::kRec709LumaGreen * g) + (detail::kRec709LumaBlue * b);
 }
 
-[[nodiscard]] auto apply_auto_exposure_stage(Backend& backend, GpuImage& image, const double strength)
-  -> Result<void> {
-  if (strength == 0.0) {
-    return {};
+template <typename T>
+[[nodiscard]] auto build_auto_exposure_lut(const PixelFormat format,
+                                           const std::span<const RawSample> samples,
+                                           const double strength) -> std::optional<HostLut<T>> {
+  if (samples.size() < 2U) {
+    return std::nullopt;
   }
-  const std::uint64_t total_pixels = static_cast<std::uint64_t>(image.width) * image.height;
-  auto plan = sample_plan(total_pixels);
-  if (!plan) {
-    return std::unexpected(plan.error());
+  std::vector<double> lumas;
+  lumas.reserve(samples.size());
+  for (const auto& sample : samples) {
+    lumas.push_back(sample_luma(sample, format));
   }
-  auto raw_samples = sample_raw_image(backend, image, *plan);
-  if (!raw_samples) {
-    return std::unexpected(raw_samples.error());
-  }
-  if (raw_samples->size() < 2) {
-    return {};
-  }
-  std::vector<double> samples;
-  samples.reserve(raw_samples->size());
-  for (const auto& sample : *raw_samples) {
-    samples.push_back(sample_luma(sample, image.format));
-  }
-  std::ranges::sort(samples);
-  const std::size_t low_index = samples.size() / 100U;
-  const double low = samples.at(low_index);
-  const double high = samples.at(samples.size() - 1U - low_index);
+  std::ranges::sort(lumas);
+  const std::size_t low_index = lumas.size() / 100U;
+  const double low = lumas.at(low_index);
+  const double high = lumas.at(lumas.size() - 1U - low_index);
   if (!(high - low > detail::kAutoExposureMinRange)) {
-    return {};
+    return std::nullopt;
   }
   const double scale = 1.0 / (high - low);
-  return apply_unit_lut(
-    backend,
-    image,
-    1U,
-    false,
-    [low, scale, strength](std::uint32_t, std::uint32_t, const double unit, const double maximum) -> double {
-      const double stretched = std::clamp((unit - low) * scale, 0.0, 1.0);
-      return (unit + (strength * (stretched - unit))) * maximum;
-    });
+  return build_unit_lut<T>(1U,
+                           [low, scale, strength](std::uint32_t, std::uint32_t, const double unit) -> double {
+                             const double stretched = std::clamp((unit - low) * scale, 0.0, 1.0);
+                             return unit + (strength * (stretched - unit));
+                           });
 }
 
-[[nodiscard]] auto apply_backlight_stage(Backend& backend, GpuImage& image, const double strength)
-  -> Result<void> {
-  if (strength == 0.0) {
-    return {};
-  }
-  const std::uint64_t total_pixels = static_cast<std::uint64_t>(image.width) * image.height;
-  auto plan = sample_plan(total_pixels);
-  if (!plan) {
-    return std::unexpected(plan.error());
-  }
-  auto samples = sample_raw_image(backend, image, *plan);
-  if (!samples) {
-    return std::unexpected(samples.error());
-  }
-  if (samples->empty()) {
-    return {};
+template <typename T>
+[[nodiscard]] auto build_backlight_lut(const PixelFormat format,
+                                       const std::span<const RawSample> samples,
+                                       const double strength) -> std::optional<HostLut<T>> {
+  if (samples.empty()) {
+    return std::nullopt;
   }
   double sum = 0.0;
-  for (const auto& sample : *samples) {
-    sum += sample_luma(sample, image.format);
+  for (const auto& sample : samples) {
+    sum += sample_luma(sample, format);
   }
-  const double mean = sum / static_cast<double>(samples->size());
+  const double mean = sum / static_cast<double>(samples.size());
   if (!(mean > 0.0) || mean >= detail::kBacklightCorrectionMeanLimit) {
-    return {};
+    return std::nullopt;
   }
   const double exponent =
     std::clamp(std::log(detail::kBacklightCorrectionMeanLimit) / std::log(mean), 0.35, 1.0);
-  return apply_unit_lut(
-    backend,
-    image,
-    1U,
-    false,
-    [exponent, strength](std::uint32_t, std::uint32_t, const double unit, const double maximum) -> double {
-      const double corrected = std::pow(std::max(unit, 1.0e-6), exponent);
-      return (unit + (strength * (corrected - unit))) * maximum;
-    });
+  return build_unit_lut<T>(1U,
+                           [exponent, strength](std::uint32_t, std::uint32_t, const double unit) -> double {
+                             const double corrected = std::pow(std::max(unit, 1.0e-6), exponent);
+                             return unit + (strength * (corrected - unit));
+                           });
 }
 
-[[nodiscard]] auto apply_color_restoration_stage(Backend& backend, GpuImage& image, const double strength)
-  -> Result<void> {
-  if (strength == 0.0 || !is_rgb_format(image.format)) {
-    return {};
+template <typename T>
+[[nodiscard]] auto build_color_restoration_lut(const PixelFormat format,
+                                               const std::span<const RawSample> samples,
+                                               const double strength) -> std::optional<HostLut<T>> {
+  if (strength == 0.0 || !is_rgb_format(format)) {
+    return std::nullopt;
   }
-  const std::uint64_t total_pixels = static_cast<std::uint64_t>(image.width) * image.height;
-  auto plan = sample_plan(total_pixels);
-  if (!plan) {
-    return std::unexpected(plan.error());
-  }
-  auto samples = sample_raw_image(backend, image, *plan);
-  if (!samples) {
-    return std::unexpected(samples.error());
-  }
-  const double maximum = is_16_format(image.format) ? 65535.0 : 255.0;
+  const double maximum = is_16_format(format) ? 65535.0 : 255.0;
   std::array<double, 3> sums{};
   std::size_t count = 0;
-  for (const auto& sample : *samples) {
+  for (const auto& sample : samples) {
     const double r = static_cast<double>(sample.r) / maximum;
     const double g = static_cast<double>(sample.g) / maximum;
     const double b = static_cast<double>(sample.b) / maximum;
@@ -1026,28 +1049,100 @@ struct SamplePlan {
     }
   }
   if (count == 0) {
-    return {};
+    return std::nullopt;
   }
   const double target =
     (std::get<0>(sums) + std::get<1>(sums) + std::get<2>(sums)) / (3.0 * static_cast<double>(count));
   std::array<double, 3> gains{};
-  for (std::size_t c = 0; c < 3; ++c) {
+  for (std::size_t c = 0; c < gains.size(); ++c) {
     const double mean = sums.at(c) / static_cast<double>(count);
     gains.at(c) =
       mean > detail::kUnitValueFloor
         ? std::clamp(target / mean, detail::kColorRestorationGainMin, detail::kColorRestorationGainMax)
         : 1.0;
   }
-  return apply_unit_lut(
-    backend,
-    image,
-    3U,
-    true,
-    [gains, strength](
-      const std::uint32_t c, std::uint32_t, const double unit, const double maximum_value) -> double {
+  return build_unit_lut<T>(
+    3U, [gains, strength](const std::uint32_t c, std::uint32_t, const double unit) -> double {
       const double gain = gains.at(c);
-      return std::clamp(unit * (1.0 + (strength * (gain - 1.0))), 0.0, 1.0) * maximum_value;
+      return std::clamp(unit * (1.0 + (strength * (gain - 1.0))), 0.0, 1.0);
     });
+}
+
+template <typename T>
+void apply_lut_to_samples(std::vector<RawSample>& samples, const HostLut<T>& lut, const bool rgb) {
+  const std::size_t table_size = lut.table_size;
+  for (auto& sample : samples) {
+    if (lut.table_count == 3U) {
+      sample.r = static_cast<std::uint32_t>(lut.values.at(sample.r));
+      sample.g = static_cast<std::uint32_t>(lut.values.at(table_size + sample.g));
+      sample.b = static_cast<std::uint32_t>(lut.values.at((2U * table_size) + sample.b));
+    } else {
+      const auto mapped_r = static_cast<std::uint32_t>(lut.values.at(sample.r));
+      if (rgb) {
+        sample.g = static_cast<std::uint32_t>(lut.values.at(sample.g));
+        sample.b = static_cast<std::uint32_t>(lut.values.at(sample.b));
+      }
+      sample.r = mapped_r;
+    }
+  }
+}
+
+template <typename T>
+[[nodiscard]] auto apply_adaptive_lut_chain_typed(Backend& backend,
+                                                  GpuImage& image,
+                                                  const EnhancementOptions& enhancement) -> Result<void> {
+  const bool rgb = is_rgb_format(image.format);
+  const bool any_stage = enhancement.auto_exposure != 0.0 || enhancement.backlight_correction != 0.0 ||
+                         (rgb && enhancement.color_restoration != 0.0) || enhancement.ade != 0.0;
+  if (!any_stage) {
+    return {};
+  }
+  const std::uint64_t total_pixels = static_cast<std::uint64_t>(image.width) * image.height;
+  auto plan = sample_plan(total_pixels);
+  if (!plan) {
+    return std::unexpected(plan.error());
+  }
+  auto samples_result = sample_raw_image(backend, image, *plan);
+  if (!samples_result) {
+    return std::unexpected(samples_result.error());
+  }
+  std::vector<RawSample> samples = std::move(*samples_result);
+  HostLut<T> combined = identity_lut<T>();
+  bool changed = false;
+  const auto append = [&](std::optional<HostLut<T>> stage) -> void {
+    if (!stage) {
+      return;
+    }
+    apply_lut_to_samples(samples, *stage, rgb);
+    compose_lut(combined, *stage);
+    changed = true;
+  };
+  if (enhancement.auto_exposure != 0.0) {
+    append(build_auto_exposure_lut<T>(image.format, samples, enhancement.auto_exposure));
+  }
+  if (enhancement.backlight_correction != 0.0) {
+    append(build_backlight_lut<T>(image.format, samples, enhancement.backlight_correction));
+  }
+  if (enhancement.color_restoration != 0.0 && rgb) {
+    append(build_color_restoration_lut<T>(image.format, samples, enhancement.color_restoration));
+  }
+  if (enhancement.ade != 0.0) {
+    append(build_auto_exposure_lut<T>(image.format, samples, enhancement.ade));
+    append(build_color_restoration_lut<T>(image.format, samples, enhancement.ade));
+  }
+  if (!changed) {
+    return {};
+  }
+  return apply_host_lut(backend, image, combined);
+}
+
+[[nodiscard]] auto apply_adaptive_lut_chain(Backend& backend,
+                                            GpuImage& image,
+                                            const EnhancementOptions& enhancement) -> Result<void> {
+  if (is_16_format(image.format)) {
+    return apply_adaptive_lut_chain_typed<std::uint16_t>(backend, image, enhancement);
+  }
+  return apply_adaptive_lut_chain_typed<std::uint8_t>(backend, image, enhancement);
 }
 
 [[nodiscard]] auto apply_stencil_stage(Backend& backend,
@@ -1081,21 +1176,6 @@ struct SamplePlan {
   return {};
 }
 
-[[nodiscard]] auto apply_gamma_stage(Backend& backend, GpuImage& image, const double gamma) -> Result<void> {
-  if (gamma == 1.0) {
-    return {};
-  }
-  const double exponent = 1.0 / gamma;
-  return apply_unit_lut(
-    backend,
-    image,
-    1U,
-    false,
-    [exponent](std::uint32_t, std::uint32_t, const double unit, const double maximum) -> double {
-      return std::pow(unit, exponent) * maximum;
-    });
-}
-
 [[nodiscard]] auto tone_is_identity(const ChannelTone& tone) noexcept -> bool {
   return tone.shadow_input == 0.0 && tone.highlight_input == 1.0 && tone.shadow_output == 0.0 &&
          tone.highlight_output == 1.0 && tone.gamma == 1.0;
@@ -1110,36 +1190,63 @@ struct SamplePlan {
   return channel == 1U ? std::get<1>(tones) : tones.back();
 }
 
-[[nodiscard]] auto
-apply_tone_stage(Backend& backend, GpuImage& image, const std::array<ChannelTone, 3>& tones) -> Result<void> {
-  if (tone_is_identity(tones.front()) && tone_is_identity(std::get<1>(tones)) &&
-      tone_is_identity(tones.back())) {
+template <typename T>
+[[nodiscard]] auto build_gamma_tone_lut(const PixelFormat format, const PipelineOptions& options)
+  -> std::optional<HostLut<T>> {
+  const bool gamma_active = options.gamma != 1.0;
+  const bool tone_active =
+    !(tone_is_identity(options.tone.front()) && tone_is_identity(std::get<1>(options.tone)) &&
+      tone_is_identity(options.tone.back()));
+  if (!gamma_active && !tone_active) {
+    return std::nullopt;
+  }
+  HostLut<T> combined = identity_lut<T>();
+  if (gamma_active) {
+    const double exponent = 1.0 / options.gamma;
+    compose_lut(combined,
+                build_unit_lut<T>(1U, [exponent](std::uint32_t, std::uint32_t, const double unit) -> double {
+                  return std::pow(unit, exponent);
+                }));
+  }
+  if (tone_active) {
+    const bool rgb = is_rgb_format(format);
+    const std::uint32_t table_count = rgb ? 3U : 1U;
+    compose_lut(
+      combined,
+      build_unit_lut<T>(
+        table_count, [&options, rgb](const std::uint32_t c, std::uint32_t, const double unit) -> double {
+          const auto& [shadow_input, highlight_input, shadow_output, highlight_output, gamma] =
+            tone_for_channel(options.tone, rgb, c);
+          double normalized = (unit - shadow_input) / (highlight_input - shadow_input);
+          normalized = std::clamp(normalized, 0.0, 1.0);
+          if (gamma != 1.0) {
+            normalized = std::pow(normalized, 1.0 / gamma);
+          }
+          const double output = shadow_output + (normalized * (highlight_output - shadow_output));
+          return std::clamp(output, 0.0, 1.0);
+        }));
+  }
+  return combined;
+}
+
+[[nodiscard]] auto apply_gamma_tone_stage(Backend& backend, GpuImage& image, const PipelineOptions& options)
+  -> Result<void> {
+  if (is_16_format(image.format)) {
+    const auto lut = build_gamma_tone_lut<std::uint16_t>(image.format, options);
+    if (!lut) {
+      return {};
+    }
+    return apply_host_lut(backend, image, *lut);
+  }
+  const auto lut = build_gamma_tone_lut<std::uint8_t>(image.format, options);
+  if (!lut) {
     return {};
   }
-  const bool rgb = is_rgb_format(image.format);
-  const std::uint32_t table_count = rgb ? 3U : 1U;
-  return apply_unit_lut(
-    backend,
-    image,
-    table_count,
-    rgb,
-    // The shared LUT callback contract fixes channel before raw value, unit, and scale.
-    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-    [&tones, rgb](const std::uint32_t c, std::uint32_t, const double unit, const double maximum) -> double {
-      const auto& [shadow_input, highlight_input, shadow_output, highlight_output, gamma] =
-        tone_for_channel(tones, rgb, c);
-      double normalized = (unit - shadow_input) / (highlight_input - shadow_input);
-      normalized = std::clamp(normalized, 0.0, 1.0);
-      if (gamma != 1.0) {
-        normalized = std::pow(normalized, 1.0 / gamma);
-      }
-      const double output = shadow_output + (normalized * (highlight_output - shadow_output));
-      return std::clamp(output, 0.0, 1.0) * maximum;
-    });
+  return apply_host_lut(backend, image, *lut);
 }
 
 [[nodiscard]] auto apply_color_adjustments_stage_if_needed(Backend& backend,
-                                                           GpuImage& image,
+                                                           const GpuImage& image,
                                                            const ColorAdjustments& adjustments)
   -> Result<void> {
   if (adjustments.brightness == 0.0 && adjustments.contrast == 0.0 && adjustments.saturation == 0.0 &&
@@ -1147,6 +1254,30 @@ apply_tone_stage(Backend& backend, GpuImage& image, const std::array<ChannelTone
     return {};
   }
   return apply_color_adjustments_stage(backend, image, adjustments);
+}
+
+[[nodiscard]] auto unsharp_horizontal_kernel(const PixelFormat format, const std::size_t kernel_size) noexcept
+  -> Kernel {
+  const bool sixteen = is_16_format(format);
+  if (kernel_size == kUnsharpKernelSizeSeven) {
+    return sixteen ? Kernel::unsharp_h_k7_16 : Kernel::unsharp_h_k7_8;
+  }
+  if (kernel_size == kUnsharpKernelSizeNine) {
+    return sixteen ? Kernel::unsharp_h_k9_16 : Kernel::unsharp_h_k9_8;
+  }
+  return sixteen ? Kernel::unsharp_h16 : Kernel::unsharp_h8;
+}
+
+[[nodiscard]] auto unsharp_vertical_kernel(const PixelFormat format, const std::size_t kernel_size) noexcept
+  -> Kernel {
+  const bool sixteen = is_16_format(format);
+  if (kernel_size == kUnsharpKernelSizeSeven) {
+    return sixteen ? Kernel::unsharp_v_k7_16 : Kernel::unsharp_v_k7_8;
+  }
+  if (kernel_size == kUnsharpKernelSizeNine) {
+    return sixteen ? Kernel::unsharp_v_k9_16 : Kernel::unsharp_v_k9_8;
+  }
+  return sixteen ? Kernel::unsharp_v16 : Kernel::unsharp_v8;
 }
 
 [[nodiscard]] auto apply_unsharp_stage(Backend& backend, GpuImage& image, const PipelineOptions& options)
@@ -1195,7 +1326,7 @@ apply_tone_stage(Backend& backend, GpuImage& image, const std::array<ChannelTone
     .half_extent = half_extent_u32,
     .kernel_size = static_cast<std::uint32_t>(kernel_size),
   };
-  const Kernel horizontal_kernel = is_16_format(image.format) ? Kernel::unsharp_h16 : Kernel::unsharp_h8;
+  const Kernel horizontal_kernel = unsharp_horizontal_kernel(image.format, kernel_size);
   if (auto result = dispatch_kernel(backend,
                                     horizontal_kernel,
                                     static_cast<std::uint64_t>(image.width) * image.height,
@@ -1216,7 +1347,7 @@ apply_tone_stage(Backend& backend, GpuImage& image, const std::array<ChannelTone
     .kernel_size = static_cast<std::uint32_t>(kernel_size),
     .amount = static_cast<float>(amount),
   };
-  const Kernel vertical_kernel = is_16_format(image.format) ? Kernel::unsharp_v16 : Kernel::unsharp_v8;
+  const Kernel vertical_kernel = unsharp_vertical_kernel(image.format, kernel_size);
   if (auto result = dispatch_kernel(
         backend,
         vertical_kernel,
@@ -1511,19 +1642,17 @@ apply_tone_stage(Backend& backend, GpuImage& image, const std::array<ChannelTone
     const auto& dark = *options.dark_levels;
     const auto& white = *options.white_levels;
     const std::uint32_t channel_count = channels(current.format);
-    if (auto result = apply_unit_lut(
-          backend,
-          current,
-          channel_count,
-          channel_count > 1,
-          // The shared LUT callback contract fixes channel before raw value, unit, and scale.
-          // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-          [&](const std::uint32_t c, const std::uint32_t raw, double, const double maximum) -> double {
-            const auto dark_value = static_cast<double>(dark.at(c));
-            const auto white_value = static_cast<double>(white.at(c));
-            const double range = white_value - dark_value;
-            return (static_cast<double>(raw) - dark_value) / range * maximum;
-          });
+    if (auto result = apply_unit_lut(backend,
+                                     current,
+                                     channel_count,
+                                     // The LUT builder fixes channel before source value and normalized
+                                     // sample. NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+                                     [&](const std::uint32_t c, const std::uint32_t raw, double) -> double {
+                                       const auto dark_value = static_cast<double>(dark.at(c));
+                                       const auto white_value = static_cast<double>(white.at(c));
+                                       const double range = white_value - dark_value;
+                                       return (static_cast<double>(raw) - dark_value) / range;
+                                     });
         !result) {
       return std::unexpected(result.error());
     }
@@ -1575,31 +1704,8 @@ apply_tone_stage(Backend& backend, GpuImage& image, const std::array<ChannelTone
       !result) {
     return std::unexpected(result.error());
   }
-  if (options.enhancement.auto_exposure != 0.0) {
-    if (auto result = apply_auto_exposure_stage(backend, current, options.enhancement.auto_exposure);
-        !result) {
-      return std::unexpected(result.error());
-    }
-  }
-  if (options.enhancement.backlight_correction != 0.0) {
-    if (auto result = apply_backlight_stage(backend, current, options.enhancement.backlight_correction);
-        !result) {
-      return std::unexpected(result.error());
-    }
-  }
-  if (options.enhancement.color_restoration != 0.0) {
-    if (auto result = apply_color_restoration_stage(backend, current, options.enhancement.color_restoration);
-        !result) {
-      return std::unexpected(result.error());
-    }
-  }
-  if (options.enhancement.ade != 0.0) {
-    if (auto result = apply_auto_exposure_stage(backend, current, options.enhancement.ade); !result) {
-      return std::unexpected(result.error());
-    }
-    if (auto result = apply_color_restoration_stage(backend, current, options.enhancement.ade); !result) {
-      return std::unexpected(result.error());
-    }
+  if (auto result = apply_adaptive_lut_chain(backend, current, options.enhancement); !result) {
+    return std::unexpected(result.error());
   }
   if (options.enhancement.descreen != 0.0) {
     if (auto result = apply_stencil_stage(
@@ -1628,10 +1734,7 @@ apply_tone_stage(Backend& backend, GpuImage& image, const std::array<ChannelTone
 [[nodiscard]] auto apply_metal_output_stages(Backend& backend,
                                              GpuImage& current,
                                              const PipelineOptions& options) -> Result<void> {
-  if (auto result = apply_gamma_stage(backend, current, options.gamma); !result) {
-    return std::unexpected(result.error());
-  }
-  if (auto result = apply_tone_stage(backend, current, options.tone); !result) {
+  if (auto result = apply_gamma_tone_stage(backend, current, options); !result) {
     return std::unexpected(result.error());
   }
   if (auto result = apply_color_adjustments_stage_if_needed(backend, current, options.color_adjustments);
@@ -1764,6 +1867,22 @@ auto kernel_entry_name(const Kernel kernel) noexcept -> const char* {
     return "unsharp_vertical_8";
   case Kernel::unsharp_v16:
     return "unsharp_vertical_16";
+  case Kernel::unsharp_h_k7_8:
+    return "unsharp_horizontal_k7_8";
+  case Kernel::unsharp_h_k7_16:
+    return "unsharp_horizontal_k7_16";
+  case Kernel::unsharp_h_k9_8:
+    return "unsharp_horizontal_k9_8";
+  case Kernel::unsharp_h_k9_16:
+    return "unsharp_horizontal_k9_16";
+  case Kernel::unsharp_v_k7_8:
+    return "unsharp_vertical_k7_8";
+  case Kernel::unsharp_v_k7_16:
+    return "unsharp_vertical_k7_16";
+  case Kernel::unsharp_v_k9_8:
+    return "unsharp_vertical_k9_8";
+  case Kernel::unsharp_v_k9_16:
+    return "unsharp_vertical_k9_16";
   case Kernel::grayscale8:
     return "grayscale_8";
   case Kernel::grayscale16:
