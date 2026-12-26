@@ -6,7 +6,6 @@
 #include "scanner/core/image.hpp"
 #include "scanner/core/image_pipeline.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <utility>
 
