@@ -82,6 +82,14 @@ run-clang-tidy -p cmake-build-debug -quiet \
   -source-filter '^(?!.*/(?:cmake-)?build[^/]*/).*/(?:scanner_core|scanner_transport|scanner_cli|scanner_tests|platform/macos/cli)/'
 ```
 
+Windows PowerShell 的 `run-clang-tidy` 会把编译数据库路径规范化为反斜杠，过滤表达式相应使用 Windows 路径分隔符：
+
+```powershell
+python "$(Get-Command run-clang-tidy).Source" -p cmake-build-debug -quiet `
+  -clang-tidy-binary "$(Get-Command clang-tidy).Source" `
+  -source-filter '^(?!.*\\(?:cmake-)?build[^\\]*\\).*\\(?:scanner_core|scanner_transport|scanner_cli|scanner_tests)\\'
+```
+
 ## 致谢
 
 图像后处理、纸张背景归一化与文档增强在选型和验证时参考了以下公开研究与实践：

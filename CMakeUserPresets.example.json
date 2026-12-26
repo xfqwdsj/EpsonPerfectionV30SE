@@ -18,7 +18,7 @@
       "displayName": "Development Debug",
       "inherits": [
         "debug",
-        "macos-arm64",
+        "<compiler preset>",
         "local-environment"
       ]
     },
@@ -27,7 +27,7 @@
       "displayName": "Development Release",
       "inherits": [
         "release",
-        "macos-arm64",
+        "<compiler preset>",
         "local-environment"
       ]
     },

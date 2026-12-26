@@ -13,4 +13,5 @@ target_link_libraries(scanner_transport_libusb
     PRIVATE scanner_libusb
 )
 target_link_libraries(scanner_transport_libusb PRIVATE scanner_warnings)
+target_compile_definitions(scanner_transport_libusb PRIVATE $<$<PLATFORM_ID:Windows>:NOMINMAX>)
 target_compile_features(scanner_transport_libusb PUBLIC cxx_std_23)

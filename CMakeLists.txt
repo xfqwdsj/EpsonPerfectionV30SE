@@ -84,14 +84,22 @@ endif()
 
 add_library(scanner_warnings INTERFACE)
 target_compile_options(scanner_warnings INTERFACE
-    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall>
-    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wextra>
-    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wpedantic>
-    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wshadow>
+    $<$<AND:$<CXX_COMPILER_ID:AppleClang,Clang,GNU>,$<CXX_COMPILER_FRONTEND_VARIANT:GNU>>:-Wall>
+    $<$<AND:$<CXX_COMPILER_ID:AppleClang,Clang,GNU>,$<CXX_COMPILER_FRONTEND_VARIANT:GNU>>:-Wextra>
+    $<$<AND:$<CXX_COMPILER_ID:AppleClang,Clang,GNU>,$<CXX_COMPILER_FRONTEND_VARIANT:GNU>>:-Wpedantic>
+    $<$<AND:$<CXX_COMPILER_ID:AppleClang,Clang,GNU>,$<CXX_COMPILER_FRONTEND_VARIANT:GNU>>:-Wshadow>
+    $<$<AND:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-clang:-Wall>
+    $<$<AND:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-clang:-Wextra>
+    $<$<AND:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-clang:-Wpedantic>
+    $<$<AND:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-clang:-Wshadow>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
-    $<$<COMPILE_LANGUAGE:C>:-Wall>
-    $<$<COMPILE_LANGUAGE:C>:-Wextra>
-    $<$<COMPILE_LANGUAGE:C>:-Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:AppleClang,Clang,GNU>,$<C_COMPILER_FRONTEND_VARIANT:GNU>>:-Wall>
+    $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:AppleClang,Clang,GNU>,$<C_COMPILER_FRONTEND_VARIANT:GNU>>:-Wextra>
+    $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:AppleClang,Clang,GNU>,$<C_COMPILER_FRONTEND_VARIANT:GNU>>:-Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:Clang>,$<C_COMPILER_FRONTEND_VARIANT:MSVC>>:-clang:-Wall>
+    $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:Clang>,$<C_COMPILER_FRONTEND_VARIANT:MSVC>>:-clang:-Wextra>
+    $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:Clang>,$<C_COMPILER_FRONTEND_VARIANT:MSVC>>:-clang:-Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:MSVC>>:/W4>
 )
 
 add_subdirectory(scanner_core)

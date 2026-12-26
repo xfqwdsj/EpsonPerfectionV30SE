@@ -123,18 +123,18 @@
       }
     },
     {
-      "name": "windows-mingw",
+      "name": "windows-clang-cl",
       "hidden": true,
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Windows"
       },
-      "generator": "MinGW Makefiles",
+      "generator": "Ninja",
       "cacheVariables": {
-        "CMAKE_C_COMPILER": "gcc",
-        "CMAKE_CXX_COMPILER": "g++",
-        "VCPKG_TARGET_TRIPLET": "x64-mingw-static"
+        "CMAKE_C_COMPILER": "clang-cl.exe",
+        "CMAKE_CXX_COMPILER": "clang-cl.exe",
+        "VCPKG_TARGET_TRIPLET": "x64-windows"
       }
     },
     {
