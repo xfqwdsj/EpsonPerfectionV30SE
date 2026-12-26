@@ -1,0 +1,3 @@
+InheritParentConfig: true
+CheckOptions:
+  misc-include-cleaner.IgnoreHeaders: 'PrintCore\.framework/(Versions/[^/]+/)?Headers/(PMCore|PMDefinitions)\.h'

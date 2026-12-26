@@ -108,8 +108,6 @@ auto to_utf8(const CFStringRef value) -> std::string {
   return result;
 }
 
-// NOLINTBEGIN(misc-include-cleaner) -- PrintCore is exposed only through the ApplicationServices umbrella
-// header.
 auto enumerate_system_papers() -> std::vector<scanner::cli::PaperSpec> {
   std::vector<scanner::cli::PaperSpec> result;
   CFArrayRef printers = nullptr;
@@ -194,8 +192,6 @@ auto enumerate_system_papers() -> std::vector<scanner::cli::PaperSpec> {
   CFRelease(printers);
   return result;
 }
-
-// NOLINTEND(misc-include-cleaner)
 
 auto application_support_directory() -> std::filesystem::path {
   passwd entry{};

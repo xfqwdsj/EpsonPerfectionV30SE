@@ -1,0 +1,3 @@
+InheritParentConfig: true
+CheckOptions:
+  misc-include-cleaner.IgnoreHeaders: 'Windows Kits[\\/]10[\\/]Include[\\/][^\\/]+[\\/](um|shared)[\\/](guiddef|minwindef|winnt|[Ww]in[Bb]ase|handleapi|stringapiset|[Ww]in[Nn]ls|winerror|synchapi|errhandlingapi|minwinbase|ioapiset|fileapi)\.h'

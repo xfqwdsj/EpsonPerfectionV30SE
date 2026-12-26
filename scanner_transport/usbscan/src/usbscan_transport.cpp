@@ -37,8 +37,6 @@
 namespace scanner::transport {
 namespace {
 
-// NOLINTBEGIN(misc-include-cleaner) -- Win32 USBSCAN symbols come from the ordered SDK headers.
-
 constexpr GUID kStillImageInterfaceGuid{
   .Data1 = 0x6bdd1fc6UL,
   .Data2 = 0x810f,
@@ -1137,5 +1135,3 @@ extern "C" auto scanner_usbscan_enumerate_devices(const std::uint16_t vendor_id,
     return make_c_success();
   });
 }
-
-// NOLINTEND(misc-include-cleaner)
