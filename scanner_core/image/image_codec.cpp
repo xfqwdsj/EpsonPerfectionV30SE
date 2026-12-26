@@ -307,7 +307,7 @@ auto write_image(const std::filesystem::path& path,
   if (auto valid = image.validate(); !valid) {
     return std::unexpected(valid.error());
   }
-  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  std::ofstream output(path, std::ios::binary);
   if (!output) {
     return std::unexpected(
       make_path_error(SCANNER_STATUS_IO, SCANNER_DIAGNOSTIC_OUTPUT_FILE_OPEN_FAILED, path.string()));

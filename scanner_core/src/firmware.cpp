@@ -118,11 +118,12 @@ auto parse_firmware(std::span<const std::byte> file_bytes, const FirmwarePolicy&
 
 auto load_firmware_file(const std::filesystem::path& path, const FirmwarePolicy& policy)
   -> Result<FirmwareImage> {
-  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  std::ifstream input(path, std::ios::binary);
   if (!input) {
     return std::unexpected(
       make_path_error(SCANNER_STATUS_IO, SCANNER_DIAGNOSTIC_FIRMWARE_OPEN_FAILED, path.string()));
   }
+  input.seekg(0, std::ios::end);
   const auto end = input.tellg();
   if (end < 0) {
     return std::unexpected(

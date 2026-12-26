@@ -748,14 +748,24 @@ apply_shading_stage(Backend& backend, const GpuImage& image, const ShadingMap& s
                                         GpuImage& image,
                                         const GeometryOptions& geometry,
                                         const ImageSize output_size) -> Result<void> {
-  const auto x0 =
-    std::clamp<long>(std::lround(geometry.crop.left * image.width), 0, static_cast<long>(image.width) - 1);
-  const auto y0 =
-    std::clamp<long>(std::lround(geometry.crop.top * image.height), 0, static_cast<long>(image.height) - 1);
-  const auto x1 = std::clamp<long>(
-    std::lround((geometry.crop.left + geometry.crop.width) * image.width), x0 + 1, image.width);
-  const auto y1 = std::clamp<long>(
-    std::lround((geometry.crop.top + geometry.crop.height) * image.height), y0 + 1, image.height);
+  const auto x0 = std::clamp<std::int64_t>(
+    static_cast<std::int64_t>(std::llround(geometry.crop.left * static_cast<double>(image.width))),
+    std::int64_t{0},
+    static_cast<std::int64_t>(image.width) - 1);
+  const auto y0 = std::clamp<std::int64_t>(
+    static_cast<std::int64_t>(std::llround(geometry.crop.top * static_cast<double>(image.height))),
+    std::int64_t{0},
+    static_cast<std::int64_t>(image.height) - 1);
+  const auto x1 = std::clamp<std::int64_t>(
+    static_cast<std::int64_t>(
+      std::llround((geometry.crop.left + geometry.crop.width) * static_cast<double>(image.width))),
+    x0 + 1,
+    static_cast<std::int64_t>(image.width));
+  const auto y1 = std::clamp<std::int64_t>(
+    static_cast<std::int64_t>(
+      std::llround((geometry.crop.top + geometry.crop.height) * static_cast<double>(image.height))),
+    y0 + 1,
+    static_cast<std::int64_t>(image.height));
   const auto cropped_width = static_cast<std::uint32_t>(x1 - x0);
   const auto cropped_height = static_cast<std::uint32_t>(y1 - y0);
 

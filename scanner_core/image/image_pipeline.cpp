@@ -1184,10 +1184,22 @@ void fill_white(Image& image) noexcept {
     return std::unexpected(
       make_error(SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_NORMALIZED_CROP_INVALID));
   }
-  const auto x0 = std::clamp<long>(std::lround(crop.left * width), 0, width - 1);
-  const auto y0 = std::clamp<long>(std::lround(crop.top * height), 0, height - 1);
-  const auto x1 = std::clamp<long>(std::lround((crop.left + crop.width) * width), x0 + 1, width);
-  const auto y1 = std::clamp<long>(std::lround((crop.top + crop.height) * height), y0 + 1, height);
+  const auto x0 =
+    std::clamp<std::int64_t>(static_cast<std::int64_t>(std::llround(crop.left * static_cast<double>(width))),
+                             std::int64_t{0},
+                             static_cast<std::int64_t>(width) - 1);
+  const auto y0 =
+    std::clamp<std::int64_t>(static_cast<std::int64_t>(std::llround(crop.top * static_cast<double>(height))),
+                             std::int64_t{0},
+                             static_cast<std::int64_t>(height) - 1);
+  const auto x1 = std::clamp<std::int64_t>(
+    static_cast<std::int64_t>(std::llround((crop.left + crop.width) * static_cast<double>(width))),
+    x0 + 1,
+    static_cast<std::int64_t>(width));
+  const auto y1 = std::clamp<std::int64_t>(
+    static_cast<std::int64_t>(std::llround((crop.top + crop.height) * static_cast<double>(height))),
+    y0 + 1,
+    static_cast<std::int64_t>(height));
   return ImageSize{
     .width = static_cast<std::uint32_t>(x1 - x0),
     .height = static_cast<std::uint32_t>(y1 - y0),
@@ -1577,8 +1589,14 @@ auto apply_crop(Image& image, const NormalizedCrop& crop) -> Result<void> {
   if (!cropped_dims) {
     return std::unexpected(cropped_dims.error());
   }
-  const auto x0 = std::clamp<long>(std::lround(crop.left * image.width), 0, image.width - 1);
-  const auto y0 = std::clamp<long>(std::lround(crop.top * image.height), 0, image.height - 1);
+  const auto x0 = std::clamp<std::int64_t>(
+    static_cast<std::int64_t>(std::llround(crop.left * static_cast<double>(image.width))),
+    std::int64_t{0},
+    static_cast<std::int64_t>(image.width) - 1);
+  const auto y0 = std::clamp<std::int64_t>(
+    static_cast<std::int64_t>(std::llround(crop.top * static_cast<double>(image.height))),
+    std::int64_t{0},
+    static_cast<std::int64_t>(image.height) - 1);
   if (cropped_dims->width == image.width && cropped_dims->height == image.height && x0 == 0 && y0 == 0) {
     return {};
   }
