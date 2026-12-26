@@ -1,0 +1,43 @@
+# CMake, vcpkg, and local build trees
+/build/
+/cmake-build-*/
+/out/
+/vcpkg_installed/
+/compile_commands.json
+/CMakeUserPresets.json
+
+# IDE and editor state
+.idea/
+.vscode/
+*.xcuserstate
+xcuserdata/
+DerivedData/
+*.code-workspace
+
+# macOS
+.DS_Store
+
+# Python helpers / virtual environments
+.venv/
+__pycache__/
+*.pyc
+
+# Local research process workspace: working notes, probes, tools, captures, downloads
+# Curated conclusions belong in docs/RESEARCH_REPORT.md.
+/research/
+
+# Downloaded driver archives/binaries outside the ignored research workspace
+*.dmg
+*.rpm
+*.cab
+*.exe
+*.bin
+*.zip
+*.tar.gz
+
+# Platform integration build products
+/platform/**/.build/
+/platform/**/build/
+/platform/**/DerivedData/
+/platform/**/*.xcresult/
+/platform/macos/[0-9]*.[0-9]*-*/

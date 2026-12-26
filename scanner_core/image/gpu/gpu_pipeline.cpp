@@ -1,0 +1,1870 @@
+#include "gpu_backend.hpp"
+#include "scanner/core/detail/image_math.hpp"
+#include "scanner/core/detail/numeric.hpp"
+#include "scanner/core/error.hpp"
+#include "scanner/core/image.hpp"
+#include "scanner/core/image_gpu.hpp"
+#include "scanner/core/image_pipeline.hpp"
+#include "scanner/core/scan_options.hpp"
+#include "scanner/core/types.hpp"
+#include "scanner/scanner_diagnostics.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace scanner::core::gpu {
+
+namespace {
+
+using Byte = std::byte;
+
+constexpr std::size_t kRawSampleBytes = 16U;
+// Shader neighborhood loops add up to 192 to signed 32-bit pixel coordinates.
+constexpr std::uint32_t kMaxGpuDimension =
+  static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) - 192U;
+constexpr std::uint64_t kMaxGpuTileCount =
+  std::min<std::uint64_t>(std::numeric_limits<std::uint32_t>::max() / 4U,
+                          std::numeric_limits<std::size_t>::max() / (4U * sizeof(float)));
+
+using detail::kBackgroundNormalizationTarget;
+
+struct LutParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  std::uint32_t table_size;
+  std::uint32_t per_channel;
+};
+
+struct ShadingParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  std::uint32_t map_width;
+  float strength;
+};
+
+struct CropParams {
+  std::uint32_t full_width;
+  std::uint32_t full_height;
+  std::uint32_t crop_x;
+  std::uint32_t crop_y;
+  std::uint32_t dst_width;
+  std::uint32_t dst_height;
+  std::uint32_t channels;
+};
+
+struct ResizeParams {
+  std::uint32_t full_width;
+  std::uint32_t full_height;
+  std::uint32_t source_width;
+  std::uint32_t source_height;
+  std::uint32_t crop_x;
+  std::uint32_t crop_y;
+  std::uint32_t output_width;
+  std::uint32_t output_height;
+  std::uint32_t channels;
+  std::uint32_t scale_mode;
+  std::uint32_t content_width;
+  std::uint32_t content_height;
+  std::uint32_t offset_x;
+  std::uint32_t offset_y;
+  float visible_width;
+  float visible_height;
+  float origin_x;
+  float origin_y;
+};
+
+struct ColorMatrixParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  float c00;
+  float c01;
+  float c02;
+  float c10;
+  float c11;
+  float c12;
+  float c20;
+  float c21;
+  float c22;
+};
+
+struct ColorAdjustmentParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  float brightness;
+  float contrast;
+  float saturation;
+  float balance_r;
+  float balance_g;
+  float balance_b;
+};
+
+struct BackgroundTileParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  std::uint32_t tile_size;
+  std::uint32_t tile_columns;
+  std::uint32_t tile_rows;
+};
+
+struct BackgroundReferenceParams {
+  std::uint32_t tile_count;
+};
+
+struct BackgroundSmoothParams {
+  std::uint32_t tile_columns;
+  std::uint32_t tile_rows;
+  float luma_ratio;
+  float chroma_limit;
+  float sample_weight_floor;
+  float fill_confidence;
+};
+
+struct BackgroundRefineParams {
+  std::uint32_t tile_columns;
+  std::uint32_t tile_rows;
+  float strength;
+  float color_sigma;
+};
+
+struct BackgroundSeedParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  std::uint32_t tile_columns;
+  std::uint32_t tile_rows;
+  float target;
+  float seed_threshold;
+};
+
+struct BackgroundApplyParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  std::uint32_t tile_columns;
+  std::uint32_t tile_rows;
+  float strength;
+  float target;
+  float near_density_low;
+  float near_density_high;
+  float far_density_low;
+  float far_density_high;
+};
+
+struct SampleParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  std::uint32_t step;
+};
+
+struct StencilParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  float strength;
+};
+
+struct UnsharpHorizontalParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  std::uint32_t half_extent;
+  std::uint32_t kernel_size;
+};
+
+struct UnsharpVerticalParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  std::uint32_t half_extent;
+  std::uint32_t kernel_size;
+  float amount;
+};
+
+struct GrayscaleParams {
+  std::uint32_t width;
+  std::uint32_t height;
+};
+
+struct BinaryParams {
+  std::uint32_t width;
+  std::uint32_t height;
+  std::uint32_t channels;
+  std::uint32_t bytes_per_row;
+};
+
+struct RawSample {
+  std::uint32_t r;
+  std::uint32_t g;
+  std::uint32_t b;
+  std::uint32_t reserved;
+};
+
+struct GpuImage {
+  std::unique_ptr<Buffer> storage;
+  std::uint32_t width{0};
+  std::uint32_t height{0};
+  PixelFormat format{PixelFormat::rgb8};
+};
+
+static_assert(std::is_trivially_copyable_v<LutParams>);
+static_assert(std::is_trivially_copyable_v<ShadingParams>);
+static_assert(std::is_trivially_copyable_v<CropParams>);
+static_assert(std::is_trivially_copyable_v<ResizeParams>);
+static_assert(std::is_trivially_copyable_v<ColorMatrixParams>);
+static_assert(std::is_trivially_copyable_v<ColorAdjustmentParams>);
+static_assert(std::is_trivially_copyable_v<BackgroundTileParams>);
+static_assert(std::is_trivially_copyable_v<BackgroundReferenceParams>);
+static_assert(std::is_trivially_copyable_v<BackgroundSmoothParams>);
+static_assert(std::is_trivially_copyable_v<BackgroundRefineParams>);
+static_assert(std::is_trivially_copyable_v<BackgroundApplyParams>);
+static_assert(std::is_trivially_copyable_v<SampleParams>);
+static_assert(std::is_trivially_copyable_v<StencilParams>);
+static_assert(std::is_trivially_copyable_v<UnsharpHorizontalParams>);
+static_assert(std::is_trivially_copyable_v<UnsharpVerticalParams>);
+static_assert(std::is_trivially_copyable_v<GrayscaleParams>);
+static_assert(std::is_trivially_copyable_v<BinaryParams>);
+static_assert(sizeof(RawSample) == kRawSampleBytes);
+
+[[nodiscard]] auto clamp_u8_double(const double value) noexcept -> std::uint8_t {
+  if (!(value > 0.0)) {
+    return 0;
+  }
+  if (value >= detail::kU8MaxReal) {
+    return static_cast<std::uint8_t>(detail::kU8Max);
+  }
+  return static_cast<std::uint8_t>(std::lround(value));
+}
+
+[[nodiscard]] auto clamp_u16_double(const double value) noexcept -> std::uint16_t {
+  if (!(value > 0.0)) {
+    return 0;
+  }
+  if (value >= detail::kU16MaxReal) {
+    return static_cast<std::uint16_t>(detail::kU16Max);
+  }
+  return static_cast<std::uint16_t>(std::lround(value));
+}
+
+[[nodiscard]] auto is_rgb_format(const PixelFormat format) noexcept -> bool {
+  return format == PixelFormat::rgb8 || format == PixelFormat::rgb16;
+}
+
+[[nodiscard]] auto is_16_format(const PixelFormat format) noexcept -> bool {
+  return format == PixelFormat::gray16 || format == PixelFormat::rgb16;
+}
+
+[[nodiscard]] auto is_binary_format(const PixelFormat format) noexcept -> bool {
+  return format == PixelFormat::binary1;
+}
+
+[[nodiscard]] auto image_byte_size(const std::uint32_t width,
+                                   const std::uint32_t height,
+                                   const PixelFormat format) -> Result<std::size_t> {
+  if (width == 0 || height == 0) {
+    return std::unexpected(make_image_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                            SCANNER_DIAGNOSTIC_GPU_IMAGE_DIMENSIONS_INVALID,
+                                            width,
+                                            height,
+                                            channels(format),
+                                            0));
+  }
+  if (width > kMaxGpuDimension || height > kMaxGpuDimension) {
+    return std::unexpected(make_size_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                           SCANNER_DIAGNOSTIC_GPU_DISPATCH_LIMITS_EXCEEDED,
+                                           kMaxGpuDimension,
+                                           std::max(width, height)));
+  }
+  const auto channel_count = static_cast<std::uint32_t>(channels(format));
+  if (const auto pixel_count = static_cast<std::uint64_t>(width) * height;
+      !detail::checked_gpu_element_count(pixel_count, channel_count)) {
+    const auto actual_elements =
+      channel_count != 0U && pixel_count <= std::numeric_limits<std::uint64_t>::max() / channel_count
+        ? pixel_count * channel_count
+        : std::numeric_limits<std::uint64_t>::max();
+    return std::unexpected(make_size_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                           SCANNER_DIAGNOSTIC_GPU_DISPATCH_LIMITS_EXCEEDED,
+                                           std::numeric_limits<std::uint32_t>::max(),
+                                           actual_elements));
+  }
+  const std::uint64_t row_bytes =
+    is_binary_format(format)
+      ? (static_cast<std::uint64_t>(width) + 7U) / 8U
+      : static_cast<std::uint64_t>(width) * channel_count * (is_16_format(format) ? 2U : 1U);
+  const std::uint64_t total = row_bytes * static_cast<std::uint64_t>(height);
+  if (total > std::numeric_limits<std::size_t>::max()) {
+    return std::unexpected(make_image_error(
+      SCANNER_STATUS_IMAGE, SCANNER_DIAGNOSTIC_GPU_IMAGE_SIZE_OVERFLOW, width, height, channels(format), 0));
+  }
+  return total;
+}
+
+[[nodiscard]] auto allocate_gpu_image(Backend& backend,
+                                      const std::uint32_t width,
+                                      const std::uint32_t height,
+                                      const PixelFormat format) -> Result<GpuImage> {
+  auto bytes = image_byte_size(width, height, format);
+  if (!bytes) {
+    return std::unexpected(bytes.error());
+  }
+  auto storage = backend.allocate(*bytes);
+  if (!storage) {
+    return std::unexpected(storage.error());
+  }
+  return GpuImage{.storage = std::move(*storage), .width = width, .height = height, .format = format};
+}
+
+template <typename T>
+[[nodiscard]] auto typed_bytes(const std::span<const T> values) noexcept -> std::span<const Byte> {
+  return std::as_bytes(values);
+}
+
+template <typename T>
+[[nodiscard]] auto typed_writable_bytes(const std::span<T> values) noexcept -> std::span<Byte> {
+  return std::as_writable_bytes(values);
+}
+
+[[nodiscard]] auto upload_bytes(Backend& backend, const std::span<const Byte> bytes)
+  -> Result<std::unique_ptr<Buffer>> {
+  auto buffer = backend.allocate(bytes.size());
+  if (!buffer) {
+    return std::unexpected(buffer.error());
+  }
+  if (!bytes.empty()) {
+    if (auto written = backend.write(**buffer, bytes); !written) {
+      return std::unexpected(written.error());
+    }
+  }
+  return buffer;
+}
+
+template <typename T>
+[[nodiscard]] auto upload_typed(Backend& backend, const std::span<const T> values)
+  -> Result<std::unique_ptr<Buffer>> {
+  return upload_bytes(backend, typed_bytes(values));
+}
+
+[[nodiscard]] auto upload_image(Backend& backend, const Image& image) -> Result<GpuImage> {
+  auto storage = upload_bytes(backend, image.pixels);
+  if (!storage) {
+    return std::unexpected(storage.error());
+  }
+  return GpuImage{
+    .storage = std::move(*storage),
+    .width = image.width,
+    .height = image.height,
+    .format = image.format,
+  };
+}
+
+[[nodiscard]] auto download_image(Backend& backend, const GpuImage& image) -> Result<Image> {
+  auto bytes = image_byte_size(image.width, image.height, image.format);
+  if (!bytes) {
+    return std::unexpected(bytes.error());
+  }
+  Image result;
+  result.width = image.width;
+  result.height = image.height;
+  result.format = image.format;
+  result.pixels.resize(*bytes);
+  if (!result.pixels.empty()) {
+    if (auto read = backend.read(*image.storage, std::span(result.pixels.data(), result.pixels.size()));
+        !read) {
+      return std::unexpected(read.error());
+    }
+  }
+  return result;
+}
+
+template <typename Params>
+[[nodiscard]] auto dispatch_kernel(Backend& backend,
+                                   const Kernel kernel,
+                                   const std::uint64_t invocation_count,
+                                   const Params& params,
+                                   const std::initializer_list<Buffer*> buffers) -> Result<void> {
+  if (invocation_count == 0) {
+    return {};
+  }
+  if (invocation_count > std::numeric_limits<std::uint32_t>::max() || buffers.size() > kMaxKernelBuffers) {
+    return std::unexpected(make_size_error(SCANNER_STATUS_IMAGE,
+                                           SCANNER_DIAGNOSTIC_GPU_DISPATCH_LIMITS_EXCEEDED,
+                                           std::numeric_limits<std::uint32_t>::max(),
+                                           invocation_count));
+  }
+  Dispatch dispatch;
+  dispatch.kernel = kernel;
+  dispatch.invocations = static_cast<std::uint32_t>(invocation_count);
+  dispatch.params = std::as_bytes(std::span<const Params>(&params, 1U));
+  std::size_t index = 0;
+  for (Buffer* buffer : buffers) {
+    dispatch.buffers.at(index++) = buffer;
+  }
+  return backend.dispatch(dispatch);
+}
+
+template <typename T>
+[[nodiscard]] auto apply_lut_typed(Backend& backend,
+                                   GpuImage& image,
+                                   const std::span<const T> lut,
+                                   const std::uint32_t table_size,
+                                   const bool per_channel) -> Result<void> {
+  auto lut_buffer = upload_typed(backend, lut);
+  if (!lut_buffer) {
+    return std::unexpected(lut_buffer.error());
+  }
+  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+  const LutParams params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .table_size = table_size,
+    .per_channel = per_channel ? 1U : 0U,
+  };
+  const Kernel kernel = std::is_same_v<T, std::uint8_t> ? Kernel::lut8 : Kernel::lut16;
+  if (auto result = dispatch_kernel(backend,
+                                    kernel,
+                                    static_cast<std::uint64_t>(image.width) * image.height,
+                                    params,
+                                    {image.storage.get(), destination->storage.get(), lut_buffer->get()});
+      !result) {
+    return result;
+  }
+  image = std::move(*destination);
+  return {};
+}
+
+template <typename Formula>
+[[nodiscard]] auto apply_unit_lut(Backend& backend,
+                                  GpuImage& image,
+                                  const std::uint32_t table_count,
+                                  const bool per_channel,
+                                  const Formula& formula) -> Result<void> {
+  if (is_16_format(image.format)) {
+    constexpr std::uint32_t table_size = 65536;
+    std::vector<std::uint16_t> lut(static_cast<std::size_t>(table_count) * table_size);
+    auto lut_output = lut.begin();
+    for (std::uint32_t c = 0; c < table_count; ++c) {
+      for (std::uint32_t raw = 0; raw < table_size; ++raw) {
+        const double unit = static_cast<double>(raw) / detail::kU16MaxReal;
+        *lut_output++ = clamp_u16_double(formula(c, raw, unit, detail::kU16MaxReal));
+      }
+    }
+    return apply_lut_typed<std::uint16_t>(
+      backend, image, std::span<const std::uint16_t>(lut), table_size, per_channel);
+  }
+
+  constexpr std::uint32_t table_size = 256;
+  std::vector<std::uint8_t> lut(static_cast<std::size_t>(table_count) * table_size);
+  auto lut_output = lut.begin();
+  for (std::uint32_t c = 0; c < table_count; ++c) {
+    for (std::uint32_t raw = 0; raw < table_size; ++raw) {
+      const double unit = static_cast<double>(raw) / 255.0;
+      *lut_output++ = clamp_u8_double(formula(c, raw, unit, detail::kU8MaxReal));
+    }
+  }
+  return apply_lut_typed<std::uint8_t>(
+    backend, image, std::span<const std::uint8_t>(lut), table_size, per_channel);
+}
+
+[[nodiscard]] auto
+apply_shading_stage(Backend& backend, GpuImage& image, const ShadingMap& shading, const double strength)
+  -> Result<void> {
+  std::vector<float> dark(shading.dark.begin(), shading.dark.end());
+  std::vector<float> gain(shading.gain.begin(), shading.gain.end());
+  auto dark_buffer = upload_typed(backend, std::span<const float>(dark));
+  auto gain_buffer = upload_typed(backend, std::span<const float>(gain));
+  if (!dark_buffer) {
+    return std::unexpected(dark_buffer.error());
+  }
+  if (!gain_buffer) {
+    return std::unexpected(gain_buffer.error());
+  }
+  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+  const ShadingParams params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .map_width = shading.width,
+    .strength = static_cast<float>(strength),
+  };
+  const Kernel kernel = is_16_format(image.format) ? Kernel::shading16 : Kernel::shading8;
+  if (auto result = dispatch_kernel(
+        backend,
+        kernel,
+        static_cast<std::uint64_t>(image.width) * image.height,
+        params,
+        {image.storage.get(), destination->storage.get(), dark_buffer->get(), gain_buffer->get()});
+      !result) {
+    return result;
+  }
+  image = std::move(*destination);
+  return {};
+}
+
+[[nodiscard]] auto apply_background_normalization_stage(Backend& backend,
+                                                        GpuImage& image,
+                                                        const BackgroundNormalizationOptions& options)
+  -> Result<void> {
+  if (!options.enabled || options.strength == 0.0 || image.format == PixelFormat::binary1) {
+    return {};
+  }
+  const std::uint32_t tile_size = detail::background_tile_size(image.width, image.height, options.scale);
+  const std::uint32_t tile_columns = detail::ceil_div_u32(image.width, tile_size);
+  const std::uint32_t tile_rows = detail::ceil_div_u32(image.height, tile_size);
+  const auto tile_count_64 = static_cast<std::uint64_t>(tile_columns) * tile_rows;
+  if (tile_count_64 > kMaxGpuTileCount) {
+    return std::unexpected(make_size_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                           SCANNER_DIAGNOSTIC_GPU_DISPATCH_LIMITS_EXCEEDED,
+                                           kMaxGpuTileCount,
+                                           tile_count_64));
+  }
+  const auto tile_count = static_cast<std::uint32_t>(tile_count_64);
+  const std::size_t tile_bytes = static_cast<std::size_t>(tile_count) * 4U * sizeof(float);
+  auto tile_map = backend.allocate(tile_bytes);
+  if (!tile_map) {
+    return std::unexpected(tile_map.error());
+  }
+  auto reference = backend.allocate(4U * sizeof(float));
+  if (!reference) {
+    return std::unexpected(reference.error());
+  }
+  auto background = backend.allocate(tile_bytes);
+  if (!background) {
+    return std::unexpected(background.error());
+  }
+  std::unique_ptr<Buffer> refined_background;
+  if (options.smoothing > 0.0) {
+    auto refined = backend.allocate(tile_bytes);
+    if (!refined) {
+      return std::unexpected(refined.error());
+    }
+    refined_background = std::move(*refined);
+  }
+  const std::uint64_t pixel_count = static_cast<std::uint64_t>(image.width) * image.height;
+  auto seeds = backend.allocate(pixel_count);
+  if (!seeds) {
+    return std::unexpected(seeds.error());
+  }
+  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+
+  const BackgroundTileParams tile_params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .tile_size = tile_size,
+    .tile_columns = tile_columns,
+    .tile_rows = tile_rows,
+  };
+  const Kernel tile_kernel =
+    is_16_format(image.format) ? Kernel::background_tiles16 : Kernel::background_tiles8;
+  if (auto result = dispatch_kernel(
+        backend, tile_kernel, tile_count, tile_params, {image.storage.get(), tile_map->get()});
+      !result) {
+    return result;
+  }
+
+  const BackgroundReferenceParams reference_params{.tile_count = tile_count};
+  if (auto result = dispatch_kernel(
+        backend, Kernel::background_reference, 1, reference_params, {tile_map->get(), reference->get()});
+      !result) {
+    return result;
+  }
+
+  const BackgroundSmoothParams smooth_params{
+    .tile_columns = tile_columns,
+    .tile_rows = tile_rows,
+    .luma_ratio = detail::background_luma_ratio(static_cast<float>(options.color_tolerance)),
+    .chroma_limit = detail::background_chroma_limit(static_cast<float>(options.color_tolerance)),
+    .sample_weight_floor = detail::kBackgroundSampleWeightFloor,
+    .fill_confidence = detail::kBackgroundRefineFillConfidence,
+  };
+  if (auto result = dispatch_kernel(backend,
+                                    Kernel::background_smooth,
+                                    tile_count,
+                                    smooth_params,
+                                    {tile_map->get(), reference->get(), background->get()});
+      !result) {
+    return result;
+  }
+  if (refined_background) {
+    const BackgroundRefineParams refine_params{
+      .tile_columns = tile_columns,
+      .tile_rows = tile_rows,
+      .strength = static_cast<float>(options.smoothing),
+      .color_sigma = detail::background_refine_color_sigma(static_cast<float>(options.smoothing)),
+    };
+    if (auto result = dispatch_kernel(backend,
+                                      Kernel::background_refine,
+                                      tile_count,
+                                      refine_params,
+                                      {background->get(), refined_background.get()});
+        !result) {
+      return result;
+    }
+  }
+  Buffer* active_background = refined_background ? refined_background.get() : background->get();
+  const auto ink_protection = static_cast<float>(options.ink_protection);
+  const BackgroundSeedParams seed_params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .tile_columns = tile_columns,
+    .tile_rows = tile_rows,
+    .target = kBackgroundNormalizationTarget,
+    .seed_threshold = detail::background_strong_seed_density(ink_protection),
+  };
+  const Kernel seed_kernel =
+    is_16_format(image.format) ? Kernel::background_seed16 : Kernel::background_seed8;
+  if (auto result = dispatch_kernel(backend,
+                                    seed_kernel,
+                                    pixel_count,
+                                    seed_params,
+                                    {image.storage.get(), active_background, seeds->get()});
+      !result) {
+    return result;
+  }
+  const BackgroundApplyParams apply_params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .tile_columns = tile_columns,
+    .tile_rows = tile_rows,
+    .strength = static_cast<float>(options.strength),
+    .target = kBackgroundNormalizationTarget,
+    .near_density_low = detail::background_near_density_low(ink_protection),
+    .near_density_high = detail::background_near_density_high(ink_protection),
+    .far_density_low = detail::background_far_density_low(ink_protection),
+    .far_density_high = detail::background_far_density_high(ink_protection),
+  };
+  const Kernel apply_kernel =
+    is_16_format(image.format) ? Kernel::background_apply16 : Kernel::background_apply8;
+  if (auto result =
+        dispatch_kernel(backend,
+                        apply_kernel,
+                        pixel_count,
+                        apply_params,
+                        {image.storage.get(), destination->storage.get(), active_background, seeds->get()});
+      !result) {
+    return result;
+  }
+  image = std::move(*destination);
+  return {};
+}
+
+[[nodiscard]] auto apply_geometry_stage(Backend& backend,
+                                        GpuImage& image,
+                                        const GeometryOptions& geometry,
+                                        const ImageSize output_size) -> Result<void> {
+  const auto x0 =
+    std::clamp<long>(std::lround(geometry.crop.left * image.width), 0, static_cast<long>(image.width) - 1);
+  const auto y0 =
+    std::clamp<long>(std::lround(geometry.crop.top * image.height), 0, static_cast<long>(image.height) - 1);
+  const auto x1 = std::clamp<long>(
+    std::lround((geometry.crop.left + geometry.crop.width) * image.width), x0 + 1, image.width);
+  const auto y1 = std::clamp<long>(
+    std::lround((geometry.crop.top + geometry.crop.height) * image.height), y0 + 1, image.height);
+  const auto cropped_width = static_cast<std::uint32_t>(x1 - x0);
+  const auto cropped_height = static_cast<std::uint32_t>(y1 - y0);
+
+  if (const bool resize = geometry.output_width != 0 || geometry.output_height != 0; !resize) {
+    if (x0 == 0 && y0 == 0 && cropped_width == image.width && cropped_height == image.height) {
+      return {};
+    }
+    auto destination = allocate_gpu_image(backend, cropped_width, cropped_height, image.format);
+    if (!destination) {
+      return std::unexpected(destination.error());
+    }
+    const CropParams params{
+      .full_width = image.width,
+      .full_height = image.height,
+      .crop_x = static_cast<std::uint32_t>(x0),
+      .crop_y = static_cast<std::uint32_t>(y0),
+      .dst_width = cropped_width,
+      .dst_height = cropped_height,
+      .channels = channels(image.format),
+    };
+    const Kernel kernel = is_16_format(image.format) ? Kernel::crop16 : Kernel::crop8;
+    if (auto result = dispatch_kernel(backend,
+                                      kernel,
+                                      static_cast<std::uint64_t>(cropped_width) * cropped_height,
+                                      params,
+                                      {image.storage.get(), destination->storage.get()});
+        !result) {
+      return result;
+    }
+    image = std::move(*destination);
+    return {};
+  }
+
+  std::uint32_t content_width = cropped_width;
+  std::uint32_t content_height = cropped_height;
+  std::uint32_t offset_x = 0;
+  std::uint32_t offset_y = 0;
+  double visible_width = cropped_width;
+  double visible_height = cropped_height;
+  double origin_x = 0.0;
+  double origin_y = 0.0;
+  if (geometry.scale_mode == ScaleMode::fit) {
+    const double scale =
+      std::min(static_cast<double>(output_size.width) / static_cast<double>(cropped_width),
+               static_cast<double>(output_size.height) / static_cast<double>(cropped_height));
+    content_width = std::clamp<std::uint32_t>(
+      static_cast<std::uint32_t>(std::max(1L, std::lround(cropped_width * scale))), 1U, output_size.width);
+    content_height = std::clamp<std::uint32_t>(
+      static_cast<std::uint32_t>(std::max(1L, std::lround(cropped_height * scale))), 1U, output_size.height);
+    offset_x = (output_size.width - content_width) / 2U;
+    offset_y = (output_size.height - content_height) / 2U;
+  } else if (geometry.scale_mode == ScaleMode::fill) {
+    const double source_aspect = static_cast<double>(cropped_width) / static_cast<double>(cropped_height);
+    const double output_aspect =
+      static_cast<double>(output_size.width) / static_cast<double>(output_size.height);
+    if (source_aspect > output_aspect) {
+      visible_width = static_cast<double>(cropped_height) * output_aspect;
+    } else {
+      visible_height = static_cast<double>(cropped_width) / output_aspect;
+    }
+    origin_x = (static_cast<double>(cropped_width) - visible_width) * detail::kHalf;
+    origin_y = (static_cast<double>(cropped_height) - visible_height) * detail::kHalf;
+  }
+
+  auto destination = allocate_gpu_image(backend, output_size.width, output_size.height, image.format);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+  const ResizeParams params{
+    .full_width = image.width,
+    .full_height = image.height,
+    .source_width = cropped_width,
+    .source_height = cropped_height,
+    .crop_x = static_cast<std::uint32_t>(x0),
+    .crop_y = static_cast<std::uint32_t>(y0),
+    .output_width = output_size.width,
+    .output_height = output_size.height,
+    .channels = channels(image.format),
+    .scale_mode = std::to_underlying(geometry.scale_mode),
+    .content_width = content_width,
+    .content_height = content_height,
+    .offset_x = offset_x,
+    .offset_y = offset_y,
+    .visible_width = static_cast<float>(visible_width),
+    .visible_height = static_cast<float>(visible_height),
+    .origin_x = static_cast<float>(origin_x),
+    .origin_y = static_cast<float>(origin_y),
+  };
+  const Kernel kernel = is_16_format(image.format) ? Kernel::resize16 : Kernel::resize8;
+  if (auto result = dispatch_kernel(backend,
+                                    kernel,
+                                    static_cast<std::uint64_t>(output_size.width) * output_size.height,
+                                    params,
+                                    {image.storage.get(), destination->storage.get()});
+      !result) {
+    return result;
+  }
+  image = std::move(*destination);
+  return {};
+}
+
+[[nodiscard]] auto apply_color_matrix_stage(Backend& backend, GpuImage& image, const ColorMatrix& matrix)
+  -> Result<void> {
+  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+  const auto& [c00, c01, c02, c10, c11, c12, c20, c21, c22] = matrix.coefficients;
+  const ColorMatrixParams params{
+    .width = image.width,
+    .height = image.height,
+    .c00 = static_cast<float>(c00),
+    .c01 = static_cast<float>(c01),
+    .c02 = static_cast<float>(c02),
+    .c10 = static_cast<float>(c10),
+    .c11 = static_cast<float>(c11),
+    .c12 = static_cast<float>(c12),
+    .c20 = static_cast<float>(c20),
+    .c21 = static_cast<float>(c21),
+    .c22 = static_cast<float>(c22),
+  };
+  const Kernel kernel = is_16_format(image.format) ? Kernel::color_matrix16 : Kernel::color_matrix8;
+  if (auto result = dispatch_kernel(backend,
+                                    kernel,
+                                    static_cast<std::uint64_t>(image.width) * image.height,
+                                    params,
+                                    {image.storage.get(), destination->storage.get()});
+      !result) {
+    return result;
+  }
+  image = std::move(*destination);
+  return {};
+}
+
+[[nodiscard]] auto apply_color_adjustments_stage(Backend& backend,
+                                                 GpuImage& image,
+                                                 const ColorAdjustments& adjustments) -> Result<void> {
+  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+  const auto& [balance_r, balance_g, balance_b] = adjustments.color_balance;
+  const ColorAdjustmentParams params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .brightness = static_cast<float>(adjustments.brightness),
+    .contrast = static_cast<float>(adjustments.contrast),
+    .saturation = static_cast<float>(adjustments.saturation),
+    .balance_r = static_cast<float>(balance_r),
+    .balance_g = static_cast<float>(balance_g),
+    .balance_b = static_cast<float>(balance_b),
+  };
+  const Kernel kernel = is_16_format(image.format) ? Kernel::color_adjustments16 : Kernel::color_adjustments8;
+  if (auto result = dispatch_kernel(backend,
+                                    kernel,
+                                    static_cast<std::uint64_t>(image.width) * image.height,
+                                    params,
+                                    {image.storage.get(), destination->storage.get()});
+      !result) {
+    return result;
+  }
+  image = std::move(*destination);
+  return {};
+}
+
+struct SamplePlan {
+  std::uint32_t step{1U};
+  std::uint32_t count{0U};
+};
+
+[[nodiscard]] auto sample_plan(const std::uint64_t total_pixels) -> Result<SamplePlan> {
+  if (total_pixels == 0) {
+    return SamplePlan{};
+  }
+  const std::uint64_t step = std::max<std::uint64_t>(1U, total_pixels / 65536U);
+  const std::uint64_t count = (total_pixels + step - 1U) / step;
+  if (step > std::numeric_limits<std::uint32_t>::max() || count > std::numeric_limits<std::uint32_t>::max() ||
+      total_pixels > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(make_size_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                           SCANNER_DIAGNOSTIC_GPU_IMAGE_TOO_LARGE_FOR_SAMPLING,
+                                           std::numeric_limits<std::uint32_t>::max(),
+                                           total_pixels));
+  }
+  return SamplePlan{
+    .step = static_cast<std::uint32_t>(step),
+    .count = static_cast<std::uint32_t>(count),
+  };
+}
+
+[[nodiscard]] auto sample_raw_image(Backend& backend, const GpuImage& image, const SamplePlan plan)
+  -> Result<std::vector<RawSample>> {
+  auto sample_buffer = backend.allocate(static_cast<std::size_t>(plan.count) * sizeof(RawSample));
+  if (!sample_buffer) {
+    return std::unexpected(sample_buffer.error());
+  }
+  const SampleParams params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .step = plan.step,
+  };
+  const Kernel kernel = is_16_format(image.format) ? Kernel::sample16 : Kernel::sample8;
+  if (auto result =
+        dispatch_kernel(backend, kernel, plan.count, params, {image.storage.get(), sample_buffer->get()});
+      !result) {
+    return std::unexpected(result.error());
+  }
+  std::vector<RawSample> samples(plan.count);
+  if (!samples.empty()) {
+    if (auto read = backend.read(**sample_buffer, typed_writable_bytes(std::span(samples))); !read) {
+      return std::unexpected(read.error());
+    }
+  }
+  return samples;
+}
+
+[[nodiscard]] auto sample_luma(const RawSample& sample, const PixelFormat format) -> double {
+  const double maximum = is_16_format(format) ? 65535.0 : 255.0;
+  const double r = static_cast<double>(sample.r) / maximum;
+  if (!is_rgb_format(format)) {
+    return r;
+  }
+  const double g = static_cast<double>(sample.g) / maximum;
+  const double b = static_cast<double>(sample.b) / maximum;
+  return (detail::kRec709LumaRed * r) + (detail::kRec709LumaGreen * g) + (detail::kRec709LumaBlue * b);
+}
+
+[[nodiscard]] auto apply_auto_exposure_stage(Backend& backend, GpuImage& image, const double strength)
+  -> Result<void> {
+  if (strength == 0.0) {
+    return {};
+  }
+  const std::uint64_t total_pixels = static_cast<std::uint64_t>(image.width) * image.height;
+  auto plan = sample_plan(total_pixels);
+  if (!plan) {
+    return std::unexpected(plan.error());
+  }
+  auto raw_samples = sample_raw_image(backend, image, *plan);
+  if (!raw_samples) {
+    return std::unexpected(raw_samples.error());
+  }
+  if (raw_samples->size() < 2) {
+    return {};
+  }
+  std::vector<double> samples;
+  samples.reserve(raw_samples->size());
+  for (const auto& sample : *raw_samples) {
+    samples.push_back(sample_luma(sample, image.format));
+  }
+  std::ranges::sort(samples);
+  const std::size_t low_index = samples.size() / 100U;
+  const double low = samples.at(low_index);
+  const double high = samples.at(samples.size() - 1U - low_index);
+  if (!(high - low > detail::kAutoExposureMinRange)) {
+    return {};
+  }
+  const double scale = 1.0 / (high - low);
+  return apply_unit_lut(
+    backend,
+    image,
+    1U,
+    false,
+    [low, scale, strength](std::uint32_t, std::uint32_t, const double unit, const double maximum) -> double {
+      const double stretched = std::clamp((unit - low) * scale, 0.0, 1.0);
+      return (unit + (strength * (stretched - unit))) * maximum;
+    });
+}
+
+[[nodiscard]] auto apply_backlight_stage(Backend& backend, GpuImage& image, const double strength)
+  -> Result<void> {
+  if (strength == 0.0) {
+    return {};
+  }
+  const std::uint64_t total_pixels = static_cast<std::uint64_t>(image.width) * image.height;
+  auto plan = sample_plan(total_pixels);
+  if (!plan) {
+    return std::unexpected(plan.error());
+  }
+  auto samples = sample_raw_image(backend, image, *plan);
+  if (!samples) {
+    return std::unexpected(samples.error());
+  }
+  if (samples->empty()) {
+    return {};
+  }
+  double sum = 0.0;
+  for (const auto& sample : *samples) {
+    sum += sample_luma(sample, image.format);
+  }
+  const double mean = sum / static_cast<double>(samples->size());
+  if (!(mean > 0.0) || mean >= detail::kBacklightCorrectionMeanLimit) {
+    return {};
+  }
+  const double exponent =
+    std::clamp(std::log(detail::kBacklightCorrectionMeanLimit) / std::log(mean), 0.35, 1.0);
+  return apply_unit_lut(
+    backend,
+    image,
+    1U,
+    false,
+    [exponent, strength](std::uint32_t, std::uint32_t, const double unit, const double maximum) -> double {
+      const double corrected = std::pow(std::max(unit, 1.0e-6), exponent);
+      return (unit + (strength * (corrected - unit))) * maximum;
+    });
+}
+
+[[nodiscard]] auto apply_color_restoration_stage(Backend& backend, GpuImage& image, const double strength)
+  -> Result<void> {
+  if (strength == 0.0 || !is_rgb_format(image.format)) {
+    return {};
+  }
+  const std::uint64_t total_pixels = static_cast<std::uint64_t>(image.width) * image.height;
+  auto plan = sample_plan(total_pixels);
+  if (!plan) {
+    return std::unexpected(plan.error());
+  }
+  auto samples = sample_raw_image(backend, image, *plan);
+  if (!samples) {
+    return std::unexpected(samples.error());
+  }
+  const double maximum = is_16_format(image.format) ? 65535.0 : 255.0;
+  std::array<double, 3> sums{};
+  std::size_t count = 0;
+  for (const auto& sample : *samples) {
+    const double r = static_cast<double>(sample.r) / maximum;
+    const double g = static_cast<double>(sample.g) / maximum;
+    const double b = static_cast<double>(sample.b) / maximum;
+    if (const double luma =
+          (detail::kRec709LumaRed * r) + (detail::kRec709LumaGreen * g) + (detail::kRec709LumaBlue * b);
+        luma > detail::kColorRestorationLumaThreshold) {
+      std::get<0>(sums) += r;
+      std::get<1>(sums) += g;
+      std::get<2>(sums) += b;
+      ++count;
+    }
+  }
+  if (count == 0) {
+    return {};
+  }
+  const double target =
+    (std::get<0>(sums) + std::get<1>(sums) + std::get<2>(sums)) / (3.0 * static_cast<double>(count));
+  std::array<double, 3> gains{};
+  for (std::size_t c = 0; c < 3; ++c) {
+    const double mean = sums.at(c) / static_cast<double>(count);
+    gains.at(c) =
+      mean > detail::kUnitValueFloor
+        ? std::clamp(target / mean, detail::kColorRestorationGainMin, detail::kColorRestorationGainMax)
+        : 1.0;
+  }
+  return apply_unit_lut(
+    backend,
+    image,
+    3U,
+    true,
+    [gains, strength](
+      const std::uint32_t c, std::uint32_t, const double unit, const double maximum_value) -> double {
+      const double gain = gains.at(c);
+      return std::clamp(unit * (1.0 + (strength * (gain - 1.0))), 0.0, 1.0) * maximum_value;
+    });
+}
+
+[[nodiscard]] auto apply_stencil_stage(Backend& backend,
+                                       GpuImage& image,
+                                       const Kernel kernel8,
+                                       const Kernel kernel16,
+                                       const double strength) -> Result<void> {
+  if (strength == 0.0) {
+    return {};
+  }
+  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+  const StencilParams params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .strength = static_cast<float>(strength),
+  };
+  const Kernel kernel = is_16_format(image.format) ? kernel16 : kernel8;
+  if (auto result = dispatch_kernel(backend,
+                                    kernel,
+                                    static_cast<std::uint64_t>(image.width) * image.height,
+                                    params,
+                                    {image.storage.get(), destination->storage.get()});
+      !result) {
+    return result;
+  }
+  image = std::move(*destination);
+  return {};
+}
+
+[[nodiscard]] auto apply_gamma_stage(Backend& backend, GpuImage& image, const double gamma) -> Result<void> {
+  if (gamma == 1.0) {
+    return {};
+  }
+  const double exponent = 1.0 / gamma;
+  return apply_unit_lut(
+    backend,
+    image,
+    1U,
+    false,
+    [exponent](std::uint32_t, std::uint32_t, const double unit, const double maximum) -> double {
+      return std::pow(unit, exponent) * maximum;
+    });
+}
+
+[[nodiscard]] auto tone_is_identity(const ChannelTone& tone) noexcept -> bool {
+  return tone.shadow_input == 0.0 && tone.highlight_input == 1.0 && tone.shadow_output == 0.0 &&
+         tone.highlight_output == 1.0 && tone.gamma == 1.0;
+}
+
+[[nodiscard]] auto tone_for_channel(const std::array<ChannelTone, 3>& tones,
+                                    const bool rgb,
+                                    const std::uint32_t channel) noexcept -> const ChannelTone& {
+  if (!rgb || channel == 0U) {
+    return tones.front();
+  }
+  return channel == 1U ? std::get<1>(tones) : tones.back();
+}
+
+[[nodiscard]] auto
+apply_tone_stage(Backend& backend, GpuImage& image, const std::array<ChannelTone, 3>& tones) -> Result<void> {
+  if (tone_is_identity(tones.front()) && tone_is_identity(std::get<1>(tones)) &&
+      tone_is_identity(tones.back())) {
+    return {};
+  }
+  const bool rgb = is_rgb_format(image.format);
+  const std::uint32_t table_count = rgb ? 3U : 1U;
+  return apply_unit_lut(
+    backend,
+    image,
+    table_count,
+    rgb,
+    // The shared LUT callback contract fixes channel before raw value, unit, and scale.
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+    [&tones, rgb](const std::uint32_t c, std::uint32_t, const double unit, const double maximum) -> double {
+      const auto& [shadow_input, highlight_input, shadow_output, highlight_output, gamma] =
+        tone_for_channel(tones, rgb, c);
+      double normalized = (unit - shadow_input) / (highlight_input - shadow_input);
+      normalized = std::clamp(normalized, 0.0, 1.0);
+      if (gamma != 1.0) {
+        normalized = std::pow(normalized, 1.0 / gamma);
+      }
+      const double output = shadow_output + (normalized * (highlight_output - shadow_output));
+      return std::clamp(output, 0.0, 1.0) * maximum;
+    });
+}
+
+[[nodiscard]] auto apply_color_adjustments_stage_if_needed(Backend& backend,
+                                                           GpuImage& image,
+                                                           const ColorAdjustments& adjustments)
+  -> Result<void> {
+  if (adjustments.brightness == 0.0 && adjustments.contrast == 0.0 && adjustments.saturation == 0.0 &&
+      adjustments.color_balance == std::array{0.0, 0.0, 0.0}) {
+    return {};
+  }
+  return apply_color_adjustments_stage(backend, image, adjustments);
+}
+
+[[nodiscard]] auto apply_unsharp_stage(Backend& backend, GpuImage& image, const PipelineOptions& options)
+  -> Result<void> {
+  const double amount = options.unsharp_amount;
+  const double radius = options.unsharp_radius;
+  if (amount == 0.0) {
+    return {};
+  }
+  const auto half_extent = static_cast<std::size_t>(std::ceil(3.0 * radius));
+  const std::size_t kernel_size = (half_extent * 2U) + 1U;
+  std::vector<float> kernel(kernel_size);
+  std::vector<double> kernel_double(kernel_size);
+  const double inverse_two_sigma_squared = 1.0 / (2.0 * radius * radius);
+  double kernel_sum = 0.0;
+  for (std::size_t i = 0; i < kernel_size; ++i) {
+    const auto offset =
+      static_cast<double>(static_cast<std::ptrdiff_t>(i) - static_cast<std::ptrdiff_t>(half_extent));
+    kernel_double.at(i) = std::exp(-(offset * offset) * inverse_two_sigma_squared);
+    kernel_sum += kernel_double.at(i);
+  }
+  for (std::size_t i = 0; i < kernel_size; ++i) {
+    kernel.at(i) = static_cast<float>(kernel_double.at(i) / kernel_sum);
+  }
+  const auto half_extent_u32 = static_cast<std::uint32_t>(half_extent);
+  if (kernel_size > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(make_size_error(SCANNER_STATUS_IMAGE,
+                                           SCANNER_DIAGNOSTIC_UNSHARP_KERNEL_TOO_LARGE,
+                                           std::numeric_limits<std::uint32_t>::max(),
+                                           kernel_size));
+  }
+  auto kernel_buffer = upload_typed(backend, std::span<const float>(kernel));
+  if (!kernel_buffer) {
+    return std::unexpected(kernel_buffer.error());
+  }
+  const std::uint64_t sample_count =
+    static_cast<std::uint64_t>(image.width) * image.height * channels(image.format);
+  auto horizontal = backend.allocate(sample_count * sizeof(float));
+  if (!horizontal) {
+    return std::unexpected(horizontal.error());
+  }
+  const UnsharpHorizontalParams horizontal_params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .half_extent = half_extent_u32,
+    .kernel_size = static_cast<std::uint32_t>(kernel_size),
+  };
+  const Kernel horizontal_kernel = is_16_format(image.format) ? Kernel::unsharp_h16 : Kernel::unsharp_h8;
+  if (auto result = dispatch_kernel(backend,
+                                    horizontal_kernel,
+                                    static_cast<std::uint64_t>(image.width) * image.height,
+                                    horizontal_params,
+                                    {image.storage.get(), horizontal->get(), kernel_buffer->get()});
+      !result) {
+    return result;
+  }
+  auto destination = allocate_gpu_image(backend, image.width, image.height, image.format);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+  const UnsharpVerticalParams vertical_params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .half_extent = half_extent_u32,
+    .kernel_size = static_cast<std::uint32_t>(kernel_size),
+    .amount = static_cast<float>(amount),
+  };
+  const Kernel vertical_kernel = is_16_format(image.format) ? Kernel::unsharp_v16 : Kernel::unsharp_v8;
+  if (auto result = dispatch_kernel(
+        backend,
+        vertical_kernel,
+        static_cast<std::uint64_t>(image.width) * image.height,
+        vertical_params,
+        {image.storage.get(), horizontal->get(), destination->storage.get(), kernel_buffer->get()});
+      !result) {
+    return result;
+  }
+  image = std::move(*destination);
+  return {};
+}
+
+[[nodiscard]] auto apply_grayscale_stage(Backend& backend, GpuImage& image) -> Result<void> {
+  if (!is_rgb_format(image.format)) {
+    return {};
+  }
+  const PixelFormat output_format =
+    image.format == PixelFormat::rgb16 ? PixelFormat::gray16 : PixelFormat::gray8;
+  auto destination = allocate_gpu_image(backend, image.width, image.height, output_format);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+  const GrayscaleParams params{.width = image.width, .height = image.height};
+  const Kernel kernel = image.format == PixelFormat::rgb16 ? Kernel::grayscale16 : Kernel::grayscale8;
+  if (auto result = dispatch_kernel(backend,
+                                    kernel,
+                                    static_cast<std::uint64_t>(image.width) * image.height,
+                                    params,
+                                    {image.storage.get(), destination->storage.get()});
+      !result) {
+    return result;
+  }
+  image = std::move(*destination);
+  return {};
+}
+
+[[nodiscard]] auto apply_binary_ordered_stage(Backend& backend, GpuImage& image) -> Result<ProcessingResult> {
+  const std::uint32_t bytes_per_row = detail::ceil_div_u32(image.width, detail::kBitsPerByte);
+  auto destination = allocate_gpu_image(backend, image.width, image.height, PixelFormat::binary1);
+  if (!destination) {
+    return std::unexpected(destination.error());
+  }
+  const BinaryParams params{
+    .width = image.width,
+    .height = image.height,
+    .channels = channels(image.format),
+    .bytes_per_row = bytes_per_row,
+  };
+  const Kernel kernel = is_16_format(image.format) ? Kernel::binary16 : Kernel::binary8;
+  const std::uint64_t invocation_count = static_cast<std::uint64_t>(bytes_per_row) * image.height;
+  if (auto result = dispatch_kernel(
+        backend, kernel, invocation_count, params, {image.storage.get(), destination->storage.get()});
+      !result) {
+    return std::unexpected(result.error());
+  }
+  image = std::move(*destination);
+  auto cpu = download_image(backend, image);
+  if (!cpu) {
+    return std::unexpected(cpu.error());
+  }
+  return ProcessingResult{.image = std::move(*cpu), .backend_used = ProcessingBackend::metal};
+}
+
+[[nodiscard]] auto apply_binary_fallback_stage(Backend& backend, const GpuImage& image)
+  -> Result<ProcessingResult> {
+  auto cpu = download_image(backend, image);
+  if (!cpu) {
+    return std::unexpected(cpu.error());
+  }
+  if (auto result = convert_to_binary(*cpu, false); !result) {
+    return std::unexpected(result.error());
+  }
+  return ProcessingResult{.image = std::move(*cpu), .backend_used = ProcessingBackend::metal};
+}
+
+[[nodiscard]] auto validate_unit_strength(const double value, const scanner_diagnostic_id diagnostic)
+  -> Result<void> {
+  if (!std::isfinite(value) || value < 0.0 || value > 1.0) {
+    return std::unexpected(
+      make_range_error(SCANNER_STATUS_INVALID_ARGUMENT, diagnostic, value, 0.0, 1.0, true));
+  }
+  return {};
+}
+
+[[nodiscard]] auto validate_calibration_request(const Image& image,
+                                                const PipelineOptions& options,
+                                                const std::uint8_t channel_count) -> Result<void> {
+  if (options.dark_levels.has_value() != options.white_levels.has_value()) {
+    return std::unexpected(
+      make_error(SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_DARK_WHITE_LEVELS_PAIR_REQUIRED));
+  }
+  if (options.dark_levels) {
+    if (image.format == PixelFormat::binary1) {
+      return std::unexpected(make_image_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                              SCANNER_DIAGNOSTIC_CALIBRATION_REQUIRES_GRAY_OR_RGB,
+                                              image.width,
+                                              image.height,
+                                              channel_count,
+                                              0));
+    }
+    if (options.dark_levels->size() < channel_count || options.white_levels->size() < channel_count) {
+      return std::unexpected(
+        make_size_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                        SCANNER_DIAGNOSTIC_CALIBRATION_VECTORS_INCOMPLETE,
+                        channel_count,
+                        std::min(options.dark_levels->size(), options.white_levels->size())));
+    }
+    for (std::uint8_t c = 0; c < channel_count; ++c) {
+      if (options.white_levels->at(c) <= options.dark_levels->at(c)) {
+        return std::unexpected(make_range_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                                SCANNER_DIAGNOSTIC_CALIBRATION_LEVELS_INVALID,
+                                                static_cast<double>(options.white_levels->at(c))));
+      }
+    }
+  }
+  if (options.calibration_enabled && options.shading_map) {
+    const auto& [width, channels, dark, gain] = *options.shading_map;
+    if (image.format == PixelFormat::binary1) {
+      return std::unexpected(make_image_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                              SCANNER_DIAGNOSTIC_CALIBRATION_REQUIRES_GRAY_OR_RGB,
+                                              image.width,
+                                              image.height,
+                                              channel_count,
+                                              0));
+    }
+    if (!std::isfinite(options.calibration_strength) || options.calibration_strength < 0.0 ||
+        options.calibration_strength > 1.0) {
+      return std::unexpected(make_range_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                              SCANNER_DIAGNOSTIC_CALIBRATION_STRENGTH_INVALID,
+                                              options.calibration_strength,
+                                              0.0,
+                                              1.0,
+                                              true));
+    }
+    if (width == 0 || channels != channel_count) {
+      return std::unexpected(make_size_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                             SCANNER_DIAGNOSTIC_SHADING_DIMENSIONS_MISMATCH,
+                                             channel_count,
+                                             channels));
+    }
+    if (const auto expected = static_cast<std::size_t>(width) * channel_count;
+        dark.size() != expected || gain.size() != expected) {
+      return std::unexpected(make_size_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                             SCANNER_DIAGNOSTIC_SHADING_ARRAYS_MISMATCH,
+                                             expected,
+                                             dark.size() == expected ? gain.size() : dark.size()));
+    }
+    if (static_cast<std::uint64_t>(image.width) * width > std::numeric_limits<std::uint32_t>::max()) {
+      return std::unexpected(make_size_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                             SCANNER_DIAGNOSTIC_GPU_SHADING_COORDINATES_TOO_LARGE,
+                                             std::numeric_limits<std::uint32_t>::max(),
+                                             static_cast<std::uint64_t>(image.width) * width));
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] auto tone_is_valid(const ChannelTone& tone) noexcept -> bool {
+  const bool finite = std::isfinite(tone.shadow_input) && std::isfinite(tone.highlight_input) &&
+                      std::isfinite(tone.shadow_output) && std::isfinite(tone.highlight_output) &&
+                      std::isfinite(tone.gamma);
+  const bool input_ordered =
+    tone.shadow_input >= 0.0 && tone.highlight_input <= 1.0 && tone.highlight_input > tone.shadow_input;
+  const bool output_ordered =
+    tone.shadow_output >= 0.0 && tone.highlight_output <= 1.0 && tone.highlight_output > tone.shadow_output;
+  return finite && input_ordered && output_ordered && tone.gamma > 0.0;
+}
+
+[[nodiscard]] auto color_adjustments_are_valid(const ColorAdjustments& adjustments) noexcept -> bool {
+  const auto in_range = [](const double value) noexcept -> bool {
+    return std::isfinite(value) && value >= -1.0 && value <= 1.0;
+  };
+  return in_range(adjustments.brightness) && in_range(adjustments.contrast) &&
+         in_range(adjustments.saturation) && std::ranges::all_of(adjustments.color_balance, in_range);
+}
+
+[[nodiscard]] auto validate_adjustment_request(const Image& image,
+                                               const PipelineOptions& options,
+                                               const std::uint8_t channel_count) -> Result<void> {
+  if (options.color_matrix && !is_rgb_format(image.format)) {
+    return std::unexpected(make_image_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                            SCANNER_DIAGNOSTIC_COLOR_MATRIX_REQUIRES_RGB,
+                                            image.width,
+                                            image.height,
+                                            channel_count,
+                                            0));
+  }
+  if (!options.icc_profile.empty() && !is_rgb_format(image.format)) {
+    return std::unexpected(make_image_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                            SCANNER_DIAGNOSTIC_ICC_TRANSFORM_REQUIRES_RGB,
+                                            image.width,
+                                            image.height,
+                                            channel_count,
+                                            0));
+  }
+  if (!(options.gamma > 0.0) || !std::isfinite(options.gamma)) {
+    return std::unexpected(
+      make_range_error(SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_GAMMA_INVALID, options.gamma));
+  }
+  for (const auto& tone : options.tone) {
+    if (!tone_is_valid(tone)) {
+      return std::unexpected(
+        make_error(SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_TONE_LEVELS_INVALID));
+    }
+  }
+  if (!color_adjustments_are_valid(options.color_adjustments)) {
+    return std::unexpected(
+      make_error(SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_COLOR_ADJUSTMENTS_INVALID));
+  }
+  if (!std::isfinite(options.unsharp_amount) || options.unsharp_amount < 0.0) {
+    return std::unexpected(make_range_error(
+      SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_UNSHARP_AMOUNT_INVALID, options.unsharp_amount));
+  }
+  if (!std::isfinite(options.unsharp_radius) || !(options.unsharp_radius > 0.0) ||
+      options.unsharp_radius > detail::kUnsharpRadiusMax) {
+    return std::unexpected(make_range_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                            SCANNER_DIAGNOSTIC_UNSHARP_RADIUS_INVALID,
+                                            options.unsharp_radius,
+                                            0.0,
+                                            detail::kUnsharpRadiusMax,
+                                            true));
+  }
+  return {};
+}
+
+[[nodiscard]] auto validate_enhancement_strengths(const EnhancementOptions& enhancement) -> Result<void> {
+  if (auto valid = validate_background_normalization_options(enhancement.background_normalization); !valid) {
+    return std::unexpected(valid.error());
+  }
+  const auto checks = std::array{
+    std::pair{enhancement.auto_exposure, SCANNER_DIAGNOSTIC_AUTO_EXPOSURE_STRENGTH_INVALID},
+    std::pair{enhancement.backlight_correction, SCANNER_DIAGNOSTIC_BACKLIGHT_CORRECTION_STRENGTH_INVALID},
+    std::pair{enhancement.color_restoration, SCANNER_DIAGNOSTIC_COLOR_RESTORATION_STRENGTH_INVALID},
+    std::pair{enhancement.ade, SCANNER_DIAGNOSTIC_ADE_STRENGTH_INVALID},
+    std::pair{enhancement.descreen, SCANNER_DIAGNOSTIC_DESCREEN_STRENGTH_INVALID},
+    std::pair{enhancement.dust_removal, SCANNER_DIAGNOSTIC_DUST_REMOVAL_STRENGTH_INVALID},
+    std::pair{enhancement.grain_reduction, SCANNER_DIAGNOSTIC_GRAIN_REDUCTION_STRENGTH_INVALID},
+  };
+  for (const auto& [value, diagnostic] : checks) {
+    if (value == 0.0) {
+      continue;
+    }
+    if (auto valid = validate_unit_strength(value, diagnostic); !valid) {
+      return std::unexpected(valid.error());
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] auto validate_gpu_request(const Image& image, const PipelineOptions& options)
+  -> Result<ImageSize> {
+  if (auto valid = image.validate(); !valid) {
+    return std::unexpected(valid.error());
+  }
+  if (auto input_bytes = image_byte_size(image.width, image.height, image.format); !input_bytes) {
+    return std::unexpected(input_bytes.error());
+  }
+  const auto channel_count = channels(image.format);
+  if (auto valid = validate_calibration_request(image, options, channel_count); !valid) {
+    return std::unexpected(valid.error());
+  }
+  auto output_size = pipeline_output_size(image.width, image.height, options.geometry);
+  if (!output_size) {
+    return std::unexpected(output_size.error());
+  }
+  if (auto output_bytes = image_byte_size(output_size->width, output_size->height, image.format);
+      !output_bytes) {
+    return std::unexpected(output_bytes.error());
+  }
+  if (auto valid = validate_adjustment_request(image, options, channel_count); !valid) {
+    return std::unexpected(valid.error());
+  }
+  if (auto valid = validate_enhancement_strengths(options.enhancement); !valid) {
+    return std::unexpected(valid.error());
+  }
+  if (output_size->width == 0 || output_size->height == 0) {
+    return std::unexpected(make_image_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                            SCANNER_DIAGNOSTIC_GPU_OUTPUT_EMPTY,
+                                            output_size->width,
+                                            output_size->height,
+                                            0,
+                                            0));
+  }
+  return output_size;
+}
+
+[[nodiscard]] auto apply_metal_calibration_stages(Backend& backend,
+                                                  GpuImage& current,
+                                                  const PipelineOptions& options) -> Result<void> {
+  if (options.dark_levels && options.white_levels) {
+    const auto& dark = *options.dark_levels;
+    const auto& white = *options.white_levels;
+    const std::uint32_t channel_count = channels(current.format);
+    if (auto result = apply_unit_lut(
+          backend,
+          current,
+          channel_count,
+          channel_count > 1,
+          // The shared LUT callback contract fixes channel before raw value, unit, and scale.
+          // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+          [&](const std::uint32_t c, const std::uint32_t raw, double, const double maximum) -> double {
+            const auto dark_value = static_cast<double>(dark.at(c));
+            const auto white_value = static_cast<double>(white.at(c));
+            const double range = white_value - dark_value;
+            return (static_cast<double>(raw) - dark_value) / range * maximum;
+          });
+        !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  if (options.calibration_enabled && options.shading_map && options.calibration_strength != 0.0) {
+    if (auto result =
+          apply_shading_stage(backend, current, *options.shading_map, options.calibration_strength);
+        !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] auto apply_metal_color_management_stages(Backend& backend,
+                                                       GpuImage& current,
+                                                       const PipelineOptions& options,
+                                                       const ImageSize output_size) -> Result<void> {
+  if (auto result = apply_geometry_stage(backend, current, options.geometry, output_size); !result) {
+    return std::unexpected(result.error());
+  }
+  if (options.color_matrix) {
+    if (auto result = apply_color_matrix_stage(backend, current, *options.color_matrix); !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  if (!options.icc_profile.empty()) {
+    auto cpu = download_image(backend, current);
+    if (!cpu) {
+      return std::unexpected(cpu.error());
+    }
+    if (auto result = apply_icc_profile(*cpu, options.icc_profile, options.icc_rendering_intent); !result) {
+      return std::unexpected(result.error());
+    }
+    auto uploaded = upload_image(backend, *cpu);
+    if (!uploaded) {
+      return std::unexpected(uploaded.error());
+    }
+    current = std::move(*uploaded);
+  }
+  return {};
+}
+
+[[nodiscard]] auto apply_metal_enhancement_stages(Backend& backend,
+                                                  GpuImage& current,
+                                                  const PipelineOptions& options) -> Result<void> {
+  if (auto result =
+        apply_background_normalization_stage(backend, current, options.enhancement.background_normalization);
+      !result) {
+    return std::unexpected(result.error());
+  }
+  if (options.enhancement.auto_exposure != 0.0) {
+    if (auto result = apply_auto_exposure_stage(backend, current, options.enhancement.auto_exposure);
+        !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  if (options.enhancement.backlight_correction != 0.0) {
+    if (auto result = apply_backlight_stage(backend, current, options.enhancement.backlight_correction);
+        !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  if (options.enhancement.color_restoration != 0.0) {
+    if (auto result = apply_color_restoration_stage(backend, current, options.enhancement.color_restoration);
+        !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  if (options.enhancement.ade != 0.0) {
+    if (auto result = apply_auto_exposure_stage(backend, current, options.enhancement.ade); !result) {
+      return std::unexpected(result.error());
+    }
+    if (auto result = apply_color_restoration_stage(backend, current, options.enhancement.ade); !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  if (options.enhancement.descreen != 0.0) {
+    if (auto result = apply_stencil_stage(
+          backend, current, Kernel::descreen8, Kernel::descreen16, options.enhancement.descreen);
+        !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  if (options.enhancement.dust_removal != 0.0) {
+    if (auto result = apply_stencil_stage(
+          backend, current, Kernel::dust8, Kernel::dust16, options.enhancement.dust_removal);
+        !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  if (options.enhancement.grain_reduction != 0.0) {
+    if (auto result = apply_stencil_stage(
+          backend, current, Kernel::grain8, Kernel::grain16, options.enhancement.grain_reduction);
+        !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] auto apply_metal_output_stages(Backend& backend,
+                                             GpuImage& current,
+                                             const PipelineOptions& options) -> Result<void> {
+  if (auto result = apply_gamma_stage(backend, current, options.gamma); !result) {
+    return std::unexpected(result.error());
+  }
+  if (auto result = apply_tone_stage(backend, current, options.tone); !result) {
+    return std::unexpected(result.error());
+  }
+  if (auto result = apply_color_adjustments_stage_if_needed(backend, current, options.color_adjustments);
+      !result) {
+    return std::unexpected(result.error());
+  }
+  if (auto result = apply_unsharp_stage(backend, current, options); !result) {
+    return std::unexpected(result.error());
+  }
+  if (options.output_color_mode == ColorMode::grayscale) {
+    if (auto result = apply_grayscale_stage(backend, current); !result) {
+      return std::unexpected(result.error());
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] auto
+run_metal_pipeline(Backend& backend, Image image, const PipelineOptions& options, const ImageSize output_size)
+  -> Result<ProcessingResult> {
+  auto current_result = upload_image(backend, image);
+  if (!current_result) {
+    return std::unexpected(current_result.error());
+  }
+  GpuImage current = std::move(*current_result);
+  image.pixels.clear();
+  image.pixels.shrink_to_fit();
+
+  if (auto result = apply_metal_calibration_stages(backend, current, options); !result) {
+    return std::unexpected(result.error());
+  }
+  if (auto result = apply_metal_color_management_stages(backend, current, options, output_size); !result) {
+    return std::unexpected(result.error());
+  }
+  if (auto result = apply_metal_enhancement_stages(backend, current, options); !result) {
+    return std::unexpected(result.error());
+  }
+  if (auto result = apply_metal_output_stages(backend, current, options); !result) {
+    return std::unexpected(result.error());
+  }
+  if (const bool wants_binary = options.output_color_mode == ColorMode::binary;
+      wants_binary && current.format != PixelFormat::binary1) {
+    if (options.ordered_dither) {
+      return apply_binary_ordered_stage(backend, current);
+    }
+    return apply_binary_fallback_stage(backend, current);
+  }
+  auto cpu = download_image(backend, current);
+  if (!cpu) {
+    return std::unexpected(cpu.error());
+  }
+  return ProcessingResult{.image = std::move(*cpu), .backend_used = ProcessingBackend::metal};
+}
+
+[[nodiscard]] auto run_cpu_pipeline(Image image, const PipelineOptions& options) -> Result<ProcessingResult> {
+  auto result = apply_image_pipeline(std::move(image), options);
+  if (!result) {
+    return std::unexpected(result.error());
+  }
+  return ProcessingResult{.image = std::move(*result), .backend_used = ProcessingBackend::cpu};
+}
+
+} // namespace
+
+auto kernel_entry_name(const Kernel kernel) noexcept -> const char* {
+  switch (kernel) {
+  case Kernel::lut8:
+    return "apply_lut_8";
+  case Kernel::lut16:
+    return "apply_lut_16";
+  case Kernel::shading8:
+    return "apply_shading_8";
+  case Kernel::shading16:
+    return "apply_shading_16";
+  case Kernel::crop8:
+    return "crop_copy_8";
+  case Kernel::crop16:
+    return "crop_copy_16";
+  case Kernel::resize8:
+    return "resize_8";
+  case Kernel::resize16:
+    return "resize_16";
+  case Kernel::color_matrix8:
+    return "color_matrix_8";
+  case Kernel::color_matrix16:
+    return "color_matrix_16";
+  case Kernel::color_adjustments8:
+    return "color_adjustments_8";
+  case Kernel::color_adjustments16:
+    return "color_adjustments_16";
+  case Kernel::background_tiles8:
+    return "background_tiles_8";
+  case Kernel::background_tiles16:
+    return "background_tiles_16";
+  case Kernel::background_reference:
+    return "background_reference";
+  case Kernel::background_smooth:
+    return "background_smooth";
+  case Kernel::background_refine:
+    return "background_refine";
+  case Kernel::background_seed8:
+    return "background_seed_8";
+  case Kernel::background_seed16:
+    return "background_seed_16";
+  case Kernel::background_apply8:
+    return "background_apply_8";
+  case Kernel::background_apply16:
+    return "background_apply_16";
+  case Kernel::sample8:
+    return "sample_8";
+  case Kernel::sample16:
+    return "sample_16";
+  case Kernel::descreen8:
+    return "descreen_8";
+  case Kernel::descreen16:
+    return "descreen_16";
+  case Kernel::grain8:
+    return "grain_8";
+  case Kernel::grain16:
+    return "grain_16";
+  case Kernel::dust8:
+    return "dust_8";
+  case Kernel::dust16:
+    return "dust_16";
+  case Kernel::unsharp_h8:
+    return "unsharp_horizontal_8";
+  case Kernel::unsharp_h16:
+    return "unsharp_horizontal_16";
+  case Kernel::unsharp_v8:
+    return "unsharp_vertical_8";
+  case Kernel::unsharp_v16:
+    return "unsharp_vertical_16";
+  case Kernel::grayscale8:
+    return "grayscale_8";
+  case Kernel::grayscale16:
+    return "grayscale_16";
+  case Kernel::binary8:
+    return "binary_ordered_8";
+  case Kernel::binary16:
+    return "binary_ordered_16";
+  case Kernel::count:
+    break;
+  }
+  return "";
+}
+
+} // namespace scanner::core::gpu
+
+namespace scanner::core {
+
+auto processing_backend_info(const ProcessingBackend backend) noexcept -> ProcessingBackendInfo {
+  switch (backend) {
+  case ProcessingBackend::cpu:
+    return ProcessingBackendInfo{.compiled = true, .available = true};
+  case ProcessingBackend::automatic:
+  case ProcessingBackend::metal:
+#ifdef SCANNER_GPU_METAL
+    return ProcessingBackendInfo{.compiled = true, .available = gpu::metal_backend_available()};
+#else
+    return ProcessingBackendInfo{.compiled = false, .available = false};
+#endif
+  }
+  return ProcessingBackendInfo{};
+}
+
+auto processing_backend_name(const ProcessingBackend backend) noexcept -> std::string_view {
+  switch (backend) {
+  case ProcessingBackend::automatic:
+    return "auto";
+  case ProcessingBackend::cpu:
+    return "cpu";
+  case ProcessingBackend::metal:
+    return "metal";
+  }
+  return "unknown";
+}
+
+auto apply_image_pipeline_with_backend(Image image,
+                                       const PipelineOptions& options,
+                                       const ProcessingBackend requested) -> Result<ProcessingResult> {
+  if (requested == ProcessingBackend::cpu) {
+    return gpu::run_cpu_pipeline(std::move(image), options);
+  }
+
+  if (const auto [compiled, available] = processing_backend_info(ProcessingBackend::metal); !available) {
+    if (requested == ProcessingBackend::automatic) {
+      return gpu::run_cpu_pipeline(std::move(image), options);
+    }
+    return std::unexpected(
+      make_error(SCANNER_STATUS_NOT_SUPPORTED, SCANNER_DIAGNOSTIC_GPU_PROCESSING_UNAVAILABLE));
+  }
+
+  if (image.format == PixelFormat::binary1) {
+    if (requested == ProcessingBackend::automatic) {
+      return gpu::run_cpu_pipeline(std::move(image), options);
+    }
+    return std::unexpected(make_image_error(SCANNER_STATUS_NOT_SUPPORTED,
+                                            SCANNER_DIAGNOSTIC_GPU_BINARY_INPUT_UNSUPPORTED,
+                                            image.width,
+                                            image.height,
+                                            1,
+                                            1));
+  }
+
+  auto validation = gpu::validate_gpu_request(image, options);
+  if (!validation) {
+    if (requested == ProcessingBackend::automatic &&
+        validation.error().status == SCANNER_STATUS_NOT_SUPPORTED) {
+      return gpu::run_cpu_pipeline(std::move(image), options);
+    }
+    return std::unexpected(validation.error());
+  }
+
+  auto backend_result = [&] -> Result<std::unique_ptr<gpu::Backend>> {
+#ifdef SCANNER_GPU_METAL
+    return gpu::create_metal_backend();
+#else
+    return std::unexpected(
+      make_error(SCANNER_STATUS_NOT_SUPPORTED, SCANNER_DIAGNOSTIC_GPU_METAL_NOT_COMPILED));
+#endif
+  }();
+  if (!backend_result) {
+    if (requested == ProcessingBackend::automatic) {
+      return gpu::run_cpu_pipeline(std::move(image), options);
+    }
+    return std::unexpected(backend_result.error());
+  }
+
+  auto result = gpu::run_metal_pipeline(**backend_result, std::move(image), options, *validation);
+  if (!result) {
+    return std::unexpected(result.error());
+  }
+  return result;
+}
+
+} // namespace scanner::core

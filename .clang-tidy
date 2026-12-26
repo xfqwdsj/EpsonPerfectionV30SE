@@ -1,0 +1,37 @@
+---
+Checks: >
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  concurrency-*,
+  cppcoreguidelines-*,
+  misc-*,
+  modernize-*,
+  performance-*,
+  portability-*,
+  readability-*
+WarningsAsErrors: ''
+HeaderFilterRegex: '(scanner_core|scanner_transport|scanner_cli|scanner_tests|platform/macos/cli)/'
+FormatStyle: file
+CheckOptions:
+  - key: bugprone-signed-bitwise.IgnorePositiveIntegerLiterals
+    value: 'true'
+  - key: cppcoreguidelines-non-private-member-variables-in-classes.IgnoreClassesWithAllMemberVariablesBeingPublic
+    value: 'true'
+  - key: misc-non-private-member-variables-in-classes.IgnoreClassesWithAllMemberVariablesBeingPublic
+    value: 'true'
+  # Above 35, orchestration functions are split by pipeline phase; scores in the
+  # 25-35 band are cohesive image kernels, protocol builders, or state machines.
+  - key: readability-function-cognitive-complexity.Threshold
+    value: '35'
+  - key: readability-identifier-length.IgnoredBindingNames
+    value: '^([a-zA-Z]|[a-zA-Z][0-9]|id|it|io|lo|hi|rc|ch|fn|in|fx|fy)$'
+  - key: readability-identifier-length.IgnoredExceptionVariableNames
+    value: '^[a-zA-Z]$'
+  - key: readability-identifier-length.IgnoredLoopCounterNames
+    value: '^[a-zA-Z_]$'
+  - key: readability-identifier-length.IgnoredParameterNames
+    value: '^([a-zA-Z]|[a-zA-Z][0-9]|id|it|io|lo|hi|rc|ch|fn|in|fx|fy)$'
+  - key: readability-identifier-length.IgnoredVariableNames
+    value: '^([a-zA-Z]|[a-zA-Z][0-9]|id|it|io|lo|hi|rc|ch|fn|in|fx|fy)$'
+...

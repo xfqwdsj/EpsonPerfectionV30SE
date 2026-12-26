@@ -1,0 +1,24 @@
+{
+  "name": "epson-perfection-v30se",
+  "version-string": "0.1.0",
+  "builtin-baseline": "5363acb796e576328288fae60c25304e227e9839",
+  "dependencies": [
+    {
+      "name": "libusb",
+      "default-features": false
+    },
+    "lcms",
+    "libpng"
+  ],
+  "features": {
+    "gpu-shaders": {
+      "description": "Build GPU post-processing shaders with Slang",
+      "dependencies": [
+        {
+          "name": "shader-slang",
+          "host": true
+        }
+      ]
+    }
+  }
+}
