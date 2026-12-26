@@ -43,7 +43,7 @@ TempFile::~TempFile() {
 }
 
 auto write_bytes(const std::filesystem::path& path, const std::span<const Byte> bytes) -> bool {
-  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  std::ofstream output(path, std::ios::binary);
   if (!output) {
     return false;
   }
@@ -54,10 +54,11 @@ auto write_bytes(const std::filesystem::path& path, const std::span<const Byte> 
 }
 
 auto read_bytes(const std::filesystem::path& path) -> std::vector<Byte> {
-  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  std::ifstream input(path, std::ios::binary);
   if (!input) {
     return {};
   }
+  input.seekg(0, std::ios::end);
   const auto end = input.tellg();
   if (end <= 0) {
     return {};

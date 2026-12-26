@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <ios>
 #include <limits>
 #include <span>
 #include <sstream>
@@ -49,7 +48,7 @@ void test_image_encoding_and_layout() {
   auto small_rgb = scanner::core::make_image(2, 3, PixelFormat::rgb8);
   EXPECT_OK(small_rgb);
   if (small_rgb) {
-    std::ostringstream png_stream(std::ios::out | std::ios::binary);
+    std::ostringstream png_stream;
     EXPECT_OK(scanner::core::encode_png(*small_rgb, png_stream));
     const std::string png = png_stream.str();
     EXPECT_TRUE(png.size() > 33);
@@ -63,7 +62,7 @@ void test_image_encoding_and_layout() {
   auto rgb16 = scanner::core::make_image(1, 1, PixelFormat::rgb16);
   EXPECT_OK(rgb16);
   if (rgb16) {
-    std::ostringstream png_stream(std::ios::out | std::ios::binary);
+    std::ostringstream png_stream;
     EXPECT_OK(scanner::core::encode_png(*rgb16, png_stream));
     const std::string png = png_stream.str();
     EXPECT_EQ(get_byte(png, 24), std::uint8_t{16});
@@ -79,7 +78,7 @@ void test_image_encoding_and_layout() {
     test_at(ppm_image->row(0), 3) = make_byte(4);
     test_at(ppm_image->row(0), 4) = make_byte(5);
     test_at(ppm_image->row(0), 5) = make_byte(6);
-    std::ostringstream ppm_stream(std::ios::out | std::ios::binary);
+    std::ostringstream ppm_stream;
     EXPECT_OK(scanner::core::encode_pnm(*ppm_image, ppm_stream, OutputFormat::ppm));
     const std::string ppm = ppm_stream.str();
     constexpr std::string_view header = "P6\n2 1\n255\n";
@@ -93,7 +92,7 @@ void test_image_encoding_and_layout() {
   EXPECT_OK(pgm16);
   if (pgm16) {
     write_le16(std::span(pgm16->row(0)), 0x1234U);
-    std::ostringstream pgm_stream(std::ios::out | std::ios::binary);
+    std::ostringstream pgm_stream;
     EXPECT_OK(scanner::core::encode_pnm(*pgm16, pgm_stream, OutputFormat::pgm));
     const std::string pgm = pgm_stream.str();
     constexpr std::string_view header = "P5\n1 1\n65535\n";
@@ -106,7 +105,7 @@ void test_image_encoding_and_layout() {
   EXPECT_OK(pbm_image);
   if (pbm_image) {
     test_at(pbm_image->row(0), 0) = make_byte(0x80);
-    std::ostringstream pgm_stream(std::ios::out | std::ios::binary);
+    std::ostringstream pgm_stream;
     EXPECT_OK(scanner::core::encode_pnm(*pbm_image, pgm_stream, OutputFormat::pgm));
     const std::string pgm = pgm_stream.str();
     constexpr std::string_view header = "P5\n1 1\n255\n";
@@ -114,9 +113,12 @@ void test_image_encoding_and_layout() {
     EXPECT_EQ(get_byte(pgm, header.size()), std::uint8_t{0xFF});
   }
 
-  EXPECT_EQ(scanner::core::output_format_from_path("image.PNG").value(), OutputFormat::png);
-  EXPECT_EQ(scanner::core::output_format_from_path("image.ppm").value(), OutputFormat::ppm);
-  EXPECT_EQ(scanner::core::output_format_from_path("image.PGM").value(), OutputFormat::pgm);
+  auto const png_format = scanner::core::output_format_from_path("image.PNG");
+  auto const ppm_format = scanner::core::output_format_from_path("image.ppm");
+  auto const pgm_format = scanner::core::output_format_from_path("image.PGM");
+  EXPECT_EQ(png_format.value(), OutputFormat::png);
+  EXPECT_EQ(ppm_format.value(), OutputFormat::ppm);
+  EXPECT_EQ(pgm_format.value(), OutputFormat::pgm);
   auto const bad_format = scanner::core::output_format_from_path("image.jpg");
   EXPECT_FALSE(bad_format.has_value());
 
