@@ -8,10 +8,14 @@
 #include <memory>
 
 #if SCANNER_HAVE_CLI_COMMON
+#include "diagnostic_format.hpp"
 #include "scanner/cli/common.hpp"
+#include "scanner/core/error.hpp"
+#include "scanner/scanner_transport_support.h"
 #include "scanner/transport/registry.hpp"
 #include "scanner/transport/registry_c_api.h"
 
+#include <array>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -28,7 +32,7 @@
 
 using namespace scanner_test;
 
-#if SCANNER_ENABLE_MOCK
+#if SCANNER_HAVE_MOCK
 namespace {
 [[nodiscard]] auto make_test_cli_services() -> scanner::cli::PlatformServices {
   scanner::cli::PlatformServices services;
@@ -50,6 +54,22 @@ namespace {
 #endif
 
 void test_cli_custom_paper_persistence() {
+#if SCANNER_TRANSPORT_SUPPORTS_USBSCAN
+  constexpr std::array<std::int64_t, 2U> allowed_backend_ids{0, 2};
+  constexpr std::string_view allowed_backend_ids_text = "{0, 2}";
+#else
+  constexpr std::array<std::int64_t, 2U> allowed_backend_ids{0, 1};
+  constexpr std::string_view allowed_backend_ids_text = "{0, 1}";
+#endif
+  const auto invalid_backend =
+    scanner::core::make_allowed_values_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                             SCANNER_DIAGNOSTIC_INVALID_BACKEND_KIND,
+                                             1,
+                                             std::span<const std::int64_t>{allowed_backend_ids});
+  EXPECT_EQ(scanner::cli::detail::format_core_error(invalid_backend),
+            std::string("invalid transport backend kind (value 1, allowed values ") +
+              std::string(allowed_backend_ids_text) + ") [diagnostic 14]");
+
   const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
   const auto directory =
     std::filesystem::temp_directory_path() / ("v30se_cli_papers_" + std::to_string(stamp));
@@ -108,7 +128,7 @@ void test_cli_custom_paper_persistence() {
   EXPECT_FALSE(static_cast<bool>(error));
 }
 
-#if SCANNER_ENABLE_MOCK
+#if SCANNER_HAVE_MOCK
 namespace {
 
 [[nodiscard]] auto read_recipe_value(const std::filesystem::path& path, const std::string_view key)

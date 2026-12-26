@@ -9,6 +9,8 @@
 #include "scanner/core/image_gpu.hpp"
 #include "scanner/core/image_pipeline.hpp"
 #include "scanner/core/scan_options.hpp"
+#include "scanner/core/transport_backend_support.hpp"
+#include "scanner/core/transport_policy.hpp"
 #include "scanner/core/types.hpp"
 #include "scanner/core/v30se_driver.hpp"
 #include "scanner/scanner_diagnostics.h"
@@ -348,7 +350,7 @@ void fill_postprocess_defaults(scanner_postprocess_options* out) noexcept {
   out.custom_output_width = postprocess.custom_output_width;
   out.custom_output_height = postprocess.custom_output_height;
   out.processing_backend = processing_backend_to_c(scanner::core::defaults::kProcessingBackend);
-  out.transport_backend = SCANNER_TRANSPORT_BACKEND_LIBUSB;
+  out.transport_backend = scanner::core::default_transport_backend();
   out.remember_history = scanner::core::defaults::kRememberHistory ? 1U : 0U;
   return out;
 }
@@ -766,22 +768,15 @@ SCANNER_C_API auto scanner_handle_create(const int backend_kind,
       return make_c_error(SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_NULL_POINTER);
     }
     *out_handle = nullptr;
-    scanner_transport_backend backend = SCANNER_TRANSPORT_BACKEND_MOCK;
-    switch (backend_kind) {
-    case SCANNER_TRANSPORT_BACKEND_MOCK:
-      backend = SCANNER_TRANSPORT_BACKEND_MOCK;
-      break;
-    case SCANNER_TRANSPORT_BACKEND_LIBUSB:
-      backend = SCANNER_TRANSPORT_BACKEND_LIBUSB;
-      break;
-    default:
-      return make_c_result(make_range_error(SCANNER_STATUS_INVALID_ARGUMENT,
-                                            SCANNER_DIAGNOSTIC_INVALID_BACKEND_KIND,
-                                            backend_kind,
-                                            0.0,
-                                            1.0,
-                                            true));
+    if (backend_kind < 0 ||
+        !scanner::core::is_supported_transport_backend_id(static_cast<std::uint32_t>(backend_kind))) {
+      return make_c_result(
+        scanner::core::make_allowed_values_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                                 SCANNER_DIAGNOSTIC_INVALID_BACKEND_KIND,
+                                                 static_cast<std::int64_t>(backend_kind),
+                                                 scanner::core::supported_transport_backend_ids()));
     }
+    const auto backend = static_cast<scanner_transport_backend>(backend_kind);
     const auto factory = scanner::core::registered_transport_factory(backend);
     if (!factory) {
       return make_c_error(SCANNER_STATUS_NOT_SUPPORTED, SCANNER_DIAGNOSTIC_BACKEND_FACTORY_MISSING);

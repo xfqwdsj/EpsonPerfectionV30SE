@@ -16,6 +16,8 @@ using std::uint8_t;
 #include <stdint.h>
 #endif
 
+#include "scanner/scanner_transport_support.h"
+
 #ifdef __clang__
 #define SCANNER_DIAGNOSTICS_CLOSED __attribute__((enum_extensibility(closed)))
 #define SCANNER_DIAGNOSTICS_SWIFT_NAME(name) __attribute__((swift_name(#name)))
@@ -76,8 +78,10 @@ typedef enum SCANNER_DIAGNOSTICS_CLOSED SCANNER_DIAGNOSTICS_SWIFT_NAME(ScannerSt
 
 /**
  * @brief Stable identifier for the specific condition behind a scanner_status.
- * @details Values are persistent ABI identifiers. Swift imports this as a closed enum;
- * adding an enumerator intentionally requires updating exhaustive Swift switches.
+ * @details Values are persistent ABI identifiers. Backend-specific enumerators are declared
+ * only when the target platform supports that backend; omitted values stay reserved. Swift
+ * imports this as a closed enum, and adding an enumerator intentionally requires updating
+ * exhaustive Swift switches.
  */
 typedef enum SCANNER_DIAGNOSTICS_CLOSED SCANNER_DIAGNOSTICS_SWIFT_NAME(ScannerDiagnosticID)
   scanner_diagnostic_id : uint32_t { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains unscoped.
@@ -212,19 +216,35 @@ typedef enum SCANNER_DIAGNOSTICS_CLOSED SCANNER_DIAGNOSTICS_SWIFT_NAME(ScannerDi
   SCANNER_DIAGNOSTIC_FIRMWARE_REQUIRED SCANNER_DIAGNOSTICS_SWIFT_NAME(firmwareRequired) = 137,
   SCANNER_DIAGNOSTIC_SCAN_AREA_OUT_OF_BOUNDS SCANNER_DIAGNOSTICS_SWIFT_NAME(scanAreaOutOfBounds) = 138,
   SCANNER_DIAGNOSTIC_USB_DEVICE_NULL SCANNER_DIAGNOSTICS_SWIFT_NAME(usbDeviceNull) = 140,
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_LIBUSB_DESCRIPTOR_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(libusbDescriptorFailed) = 141,
+#endif
   SCANNER_DIAGNOSTIC_USB_NO_BULK_ENDPOINTS SCANNER_DIAGNOSTICS_SWIFT_NAME(usbNoBulkEndpoints) = 142,
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_LIBUSB_BULK_CANCELLED SCANNER_DIAGNOSTICS_SWIFT_NAME(libusbBulkCancelled) = 143,
+#endif
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_LIBUSB_BULK_TIMEOUT SCANNER_DIAGNOSTICS_SWIFT_NAME(libusbBulkTimeout) = 144,
+#endif
   SCANNER_DIAGNOSTIC_USB_DEVICE_DISCONNECTED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbDeviceDisconnected) = 145,
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_LIBUSB_BULK_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(libusbBulkFailed) = 146,
+#endif
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_LIBUSB_INIT_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(libusbInitFailed) = 147,
+#endif
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_LIBUSB_DEVICE_LIST_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(libusbDeviceListFailed) = 148,
+#endif
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_LIBUSB_CONTEXT_UNINITIALIZED SCANNER_DIAGNOSTICS_SWIFT_NAME(libusbContextUninitialized) = 149,
+#endif
   SCANNER_DIAGNOSTIC_USB_TRANSPORT_ALREADY_OPEN SCANNER_DIAGNOSTICS_SWIFT_NAME(usbTransportAlreadyOpen) = 150,
   SCANNER_DIAGNOSTIC_USB_NO_MATCHING_DEVICE SCANNER_DIAGNOSTICS_SWIFT_NAME(usbNoMatchingDevice) = 151,
   SCANNER_DIAGNOSTIC_USB_TRANSPORT_NOT_OPEN SCANNER_DIAGNOSTICS_SWIFT_NAME(usbTransportNotOpen) = 152,
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_LIBUSB_RESET_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(libusbResetFailed) = 153,
+#endif
   SCANNER_DIAGNOSTIC_USB_WRITE_TOO_LARGE SCANNER_DIAGNOSTICS_SWIFT_NAME(usbWriteTooLarge) = 154,
   SCANNER_DIAGNOSTIC_USB_READ_TOO_LARGE SCANNER_DIAGNOSTICS_SWIFT_NAME(usbReadTooLarge) = 155,
   SCANNER_DIAGNOSTIC_USB_NEGATIVE_TIMEOUT SCANNER_DIAGNOSTICS_SWIFT_NAME(usbNegativeTimeout) = 156,
@@ -234,7 +254,9 @@ typedef enum SCANNER_DIAGNOSTICS_CLOSED SCANNER_DIAGNOSTICS_SWIFT_NAME(ScannerDi
   SCANNER_DIAGNOSTIC_MOCK_DEVICE_MISMATCH SCANNER_DIAGNOSTICS_SWIFT_NAME(mockDeviceMismatch) = 160,
   SCANNER_DIAGNOSTIC_MOCK_TRANSPORT_NOT_OPEN SCANNER_DIAGNOSTICS_SWIFT_NAME(mockTransportNotOpen) = 161,
   SCANNER_DIAGNOSTIC_MOCK_TRANSPORT_CANCELLED SCANNER_DIAGNOSTICS_SWIFT_NAME(mockTransportCancelled) = 162,
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_LIBUSB_BULK_FAILED_WITH_TRANSFER SCANNER_DIAGNOSTICS_SWIFT_NAME(libusbBulkFailedWithTransfer) = 163,
+#endif
   SCANNER_DIAGNOSTIC_INVALID_OUTPUT_VIEW_POINTER SCANNER_DIAGNOSTICS_SWIFT_NAME(invalidOutputViewPointer) = 164,
   SCANNER_DIAGNOSTIC_INVALID_SCAN_OPTIONS_POINTER SCANNER_DIAGNOSTICS_SWIFT_NAME(invalidScanOptionsPointer) = 165,
   SCANNER_DIAGNOSTIC_INVALID_IMAGE_VIEW_POINTER SCANNER_DIAGNOSTICS_SWIFT_NAME(invalidImageViewPointer) = 166,
@@ -254,6 +276,19 @@ typedef enum SCANNER_DIAGNOSTICS_CLOSED SCANNER_DIAGNOSTICS_SWIFT_NAME(ScannerDi
   SCANNER_DIAGNOSTIC_BACKGROUND_NORMALIZATION_SMOOTHING_INVALID SCANNER_DIAGNOSTICS_SWIFT_NAME(backgroundNormalizationSmoothingInvalid) = 180,
   SCANNER_DIAGNOSTIC_BACKGROUND_NORMALIZATION_INK_PROTECTION_INVALID SCANNER_DIAGNOSTICS_SWIFT_NAME(backgroundNormalizationInkProtectionInvalid) = 181,
   SCANNER_DIAGNOSTIC_BACKGROUND_NORMALIZATION_COLOR_TOLERANCE_INVALID SCANNER_DIAGNOSTICS_SWIFT_NAME(backgroundNormalizationColorToleranceInvalid) = 182,
+#if SCANNER_TRANSPORT_SUPPORTS_USBSCAN
+  SCANNER_DIAGNOSTIC_USBSCAN_ENUMERATION_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanEnumerationFailed) = 183,
+  SCANNER_DIAGNOSTIC_USBSCAN_OPEN_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanOpenFailed) = 184,
+  SCANNER_DIAGNOSTIC_USBSCAN_DESCRIPTOR_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanDescriptorFailed) = 185,
+  SCANNER_DIAGNOSTIC_USBSCAN_PIPE_CONFIGURATION_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanPipeConfigurationFailed) = 186,
+  SCANNER_DIAGNOSTIC_USBSCAN_TIMEOUT_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanTimeoutFailed) = 187,
+  SCANNER_DIAGNOSTIC_USBSCAN_BULK_READ_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanBulkReadFailed) = 188,
+  SCANNER_DIAGNOSTIC_USBSCAN_BULK_WRITE_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanBulkWriteFailed) = 189,
+  SCANNER_DIAGNOSTIC_USBSCAN_BULK_TIMEOUT SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanBulkTimeout) = 190,
+  SCANNER_DIAGNOSTIC_USBSCAN_BULK_CANCELLED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanBulkCancelled) = 191,
+  SCANNER_DIAGNOSTIC_USBSCAN_RESET_UNSUPPORTED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanResetUnsupported) = 192,
+  SCANNER_DIAGNOSTIC_USBSCAN_CANCEL_FAILED SCANNER_DIAGNOSTICS_SWIFT_NAME(usbscanCancelFailed) = 193,
+#endif
 } scanner_diagnostic_id;
 
 /** @brief Kind of the typed payload carried by scanner_diagnostic. */
@@ -262,7 +297,9 @@ typedef enum SCANNER_DIAGNOSTICS_CLOSED SCANNER_DIAGNOSTICS_SWIFT_NAME(ScannerDi
   SCANNER_DIAGNOSTIC_PAYLOAD_NONE SCANNER_DIAGNOSTICS_SWIFT_NAME(none) = 0,
   SCANNER_DIAGNOSTIC_PAYLOAD_PATH SCANNER_DIAGNOSTICS_SWIFT_NAME(path) = 1,
   SCANNER_DIAGNOSTIC_PAYLOAD_SIZE SCANNER_DIAGNOSTICS_SWIFT_NAME(size) = 2,
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_DIAGNOSTIC_PAYLOAD_LIBUSB SCANNER_DIAGNOSTICS_SWIFT_NAME(libusb) = 3,
+#endif
   SCANNER_DIAGNOSTIC_PAYLOAD_USB_TRANSFER SCANNER_DIAGNOSTICS_SWIFT_NAME(usbTransfer) = 4,
   SCANNER_DIAGNOSTIC_PAYLOAD_RANGE SCANNER_DIAGNOSTICS_SWIFT_NAME(range) = 5,
   SCANNER_DIAGNOSTIC_PAYLOAD_IMAGE SCANNER_DIAGNOSTICS_SWIFT_NAME(image) = 6,
@@ -271,6 +308,7 @@ typedef enum SCANNER_DIAGNOSTICS_CLOSED SCANNER_DIAGNOSTICS_SWIFT_NAME(ScannerDi
   SCANNER_DIAGNOSTIC_PAYLOAD_ROWS SCANNER_DIAGNOSTICS_SWIFT_NAME(rows) = 9,
   SCANNER_DIAGNOSTIC_PAYLOAD_USB_DEVICE SCANNER_DIAGNOSTICS_SWIFT_NAME(usbDevice) = 10,
   SCANNER_DIAGNOSTIC_PAYLOAD_PLATFORM SCANNER_DIAGNOSTICS_SWIFT_NAME(platform) = 11,
+  SCANNER_DIAGNOSTIC_PAYLOAD_ALLOWED_VALUES SCANNER_DIAGNOSTICS_SWIFT_NAME(allowedValues) = 12,
 } scanner_diagnostic_payload_kind;
 
 /** @brief USB operation associated with a transport diagnostic. */
@@ -310,13 +348,15 @@ typedef struct scanner_size_payload {
   uint64_t actual;
 } scanner_size_payload;
 
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
 /** @brief Numeric libusb error code and the operation that returned it. */
 typedef struct scanner_libusb_payload {
   scanner_usb_operation operation;
   int32_t error_code;
 } scanner_libusb_payload;
+#endif
 
-/** @brief Bulk-transfer context. error_code is 0 when no libusb call was made. */
+/** @brief Bulk-transfer context. error_code is 0 when no transport call was made. */
 typedef struct scanner_usb_transfer_payload {
   scanner_usb_direction direction;
   int64_t timeout_ms;
@@ -382,13 +422,34 @@ typedef struct scanner_platform_error_payload {
   int64_t code;
 } scanner_platform_error_payload;
 
-/** @brief Tagged diagnostic with one active typed member selected by payload_kind. */
+/**
+ * @brief Invalid discrete integer value and the legal values allowed for that field.
+ * @details values points to an immutable static-lifetime int64_t array owned by the library.
+ * The pointer is borrowed and must not be freed or modified by the caller. It remains valid for
+ * the library's process lifetime and is not owned by scanner_result; callers that need a stable
+ * owned copy must copy the values before calling scanner_result_free(). count is the number of
+ * entries. Inactive diagnostic members are zero.
+ */
+typedef struct scanner_allowed_values_payload {
+  int64_t value;
+  const int64_t* values;
+  size_t count;
+} scanner_allowed_values_payload;
+
+/**
+ * @brief Tagged diagnostic with one active typed member selected by payload_kind.
+ * @details Backend-specific payload members are declared only for backends supported on the
+ * target platform. Within one target platform the layout is independent of CMake options;
+ * callers must compile against the same target-platform header and library ABI revision.
+ */
 typedef struct scanner_diagnostic {
   scanner_diagnostic_id id;
   scanner_diagnostic_payload_kind payload_kind;
   scanner_path_payload path;
   scanner_size_payload size;
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   scanner_libusb_payload libusb;
+#endif
   scanner_usb_transfer_payload transfer;
   scanner_range_payload range;
   scanner_image_payload image;
@@ -397,13 +458,17 @@ typedef struct scanner_diagnostic {
   scanner_rows_payload rows;
   scanner_usb_device_payload usb_device;
   scanner_platform_error_payload platform;
+  scanner_allowed_values_payload allowed_values;
 } scanner_diagnostic;
 
 /**
  * @brief Value-returned operation result with optional library-owned text payload.
  * @details status controls caller flow; diagnostic.id identifies the fact. Inactive diagnostic
  * members are zero. If diagnostic.payload_kind is PATH, diagnostic.path.data points to
- * owned_text and is valid until scanner_result_free() is called. A scanner_result has move
+ * owned_text and is valid until scanner_result_free() is called. If diagnostic.payload_kind is
+ * ALLOWED_VALUES, diagnostic.allowed_values.values borrows immutable static library storage;
+ * it is not owned by scanner_result, must not be freed, and callers must copy it before
+ * scanner_result_free() if they need an owned copy. A scanner_result has move
  * semantics despite being a C value: copy the struct by value at most once, zero the source,
  * and call scanner_result_free() exactly once on the final live copy. Do not free owned_text
  * with free(). If optional payload allocation fails, status and diagnostic.id are still

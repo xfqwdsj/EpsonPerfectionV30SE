@@ -28,15 +28,16 @@ target_link_libraries(scanner_tests PRIVATE
     lcms2::lcms2
     PNG::PNG
 )
-target_include_directories(scanner_tests PRIVATE ${CMAKE_SOURCE_DIR}/scanner_core/src)
-target_compile_definitions(scanner_tests PRIVATE
-    SCANNER_ENABLE_MOCK=$<BOOL:${SCANNER_ENABLE_MOCK}>
+target_include_directories(scanner_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/scanner_core/src
+    ${CMAKE_SOURCE_DIR}/scanner_cli/src
 )
-if (SCANNER_ENABLE_LIBUSB)
+scanner_apply_transport_build_definitions(scanner_tests)
+if (SCANNER_HAVE_LIBUSB)
     target_link_libraries(scanner_tests PRIVATE scanner_transport_libusb)
-    target_compile_definitions(scanner_tests PRIVATE SCANNER_HAVE_LIBUSB=1)
-else()
-    target_compile_definitions(scanner_tests PRIVATE SCANNER_HAVE_LIBUSB=0)
+endif()
+if (SCANNER_HAVE_USBSCAN)
+    target_link_libraries(scanner_tests PRIVATE scanner_transport_usbscan)
 endif()
 if (SCANNER_BUILD_CLI)
     target_link_libraries(scanner_tests PRIVATE scanner_cli_common)
@@ -64,8 +65,9 @@ if (SCANNER_BUILD_CLI)
         COMMAND ${CMAKE_COMMAND}
                 "-DCLI=$<TARGET_FILE:scanner_cli>"
                 "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-contract"
-                "-DSCANNER_ENABLE_MOCK=${SCANNER_ENABLE_MOCK}"
-                "-DSCANNER_ENABLE_LIBUSB=${SCANNER_ENABLE_LIBUSB}"
+                "-DSCANNER_HAVE_MOCK=${SCANNER_HAVE_MOCK}"
+                "-DSCANNER_HAVE_LIBUSB=${SCANNER_HAVE_LIBUSB}"
+                "-DSCANNER_HAVE_USBSCAN=${SCANNER_HAVE_USBSCAN}"
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_cli_contract.cmake
     )
 endif()

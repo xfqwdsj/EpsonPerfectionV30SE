@@ -1,4 +1,5 @@
 #include "scanner/cli/common.hpp"
+#include "diagnostic_format.hpp"
 
 #include "scanner/core/configuration_defaults.hpp"
 #include "scanner/core/detail/image_math.hpp"
@@ -10,10 +11,12 @@
 #include "scanner/core/image_pipeline.hpp"
 #include "scanner/core/scan_options.hpp"
 #include "scanner/core/transport.hpp"
+#include "scanner/core/transport_policy.hpp"
 #include "scanner/core/types.hpp"
 #include "scanner/core/v30se_driver.hpp"
 #include "scanner/scanner_c_api.h"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_transport_support.h"
 
 #include <algorithm>
 #include <array>
@@ -70,6 +73,16 @@ constexpr std::string_view kRecipeMagic = "V30Scan-Recipe-1";
 [[nodiscard]] auto has_transport_backend(const PlatformServices& services,
                                          const scanner_transport_backend backend) -> bool {
   return services.transport_backend_available && services.transport_backend_available(backend);
+}
+
+[[nodiscard]] auto selected_real_transport_backend(const PlatformServices& services)
+  -> std::optional<scanner_transport_backend> {
+  for (const auto backend : core::kDefaultTransportBackendPreference) {
+    if (has_transport_backend(services, backend)) {
+      return backend;
+    }
+  }
+  return std::nullopt;
 }
 
 auto trim_copy(const std::string_view text) -> std::string {
@@ -262,10 +275,10 @@ auto validate_arguments(const std::vector<std::string>& args,
   case SCANNER_DIAGNOSTIC_INVALID_HANDLE:
     return "scanner handle is invalid";
   case SCANNER_DIAGNOSTIC_INVALID_BACKEND_KIND:
-    return "invalid image processing backend kind";
+    return "invalid transport backend kind";
   case SCANNER_DIAGNOSTIC_BACKEND_FACTORY_MISSING:
   case SCANNER_DIAGNOSTIC_BACKEND_FACTORY_NULL_TRANSPORT:
-    return "libusb transport backend is not initialized";
+    return "transport backend is not initialized";
   case SCANNER_DIAGNOSTIC_INTERNAL_INVARIANT:
     return "internal scanner invariant was violated";
   case SCANNER_DIAGNOSTIC_UNSUPPORTED_OUTPUT_EXTENSION:
@@ -488,7 +501,9 @@ auto validate_arguments(const std::vector<std::string>& args,
     return "USB device VID/PID does not match the requested device";
   case SCANNER_DIAGNOSTIC_SCAN_CANCELLED:
   case SCANNER_DIAGNOSTIC_MOCK_TRANSPORT_CANCELLED:
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   case SCANNER_DIAGNOSTIC_LIBUSB_BULK_CANCELLED:
+#endif
   case SCANNER_DIAGNOSTIC_USB_READ_CANCELLED:
     return "operation cancelled by caller";
   case SCANNER_DIAGNOSTIC_USB_WRITE_NO_PROGRESS:
@@ -515,15 +530,20 @@ auto validate_arguments(const std::vector<std::string>& args,
     return "device information block must be exactly 42 bytes";
   case SCANNER_DIAGNOSTIC_SCAN_AREA_OUT_OF_BOUNDS:
     return "scan area exceeds the V30 SE capability bounds at this DPI";
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   case SCANNER_DIAGNOSTIC_LIBUSB_DESCRIPTOR_FAILED:
     return "libusb_get_device_descriptor failed";
+#endif
   case SCANNER_DIAGNOSTIC_USB_NO_BULK_ENDPOINTS:
   case SCANNER_DIAGNOSTIC_USB_NO_INTERFACE_ENDPOINTS:
     return "USB device has no interface with both bulk IN and bulk OUT endpoints";
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   case SCANNER_DIAGNOSTIC_LIBUSB_BULK_TIMEOUT:
     return "libusb bulk transfer timed out";
+#endif
   case SCANNER_DIAGNOSTIC_USB_DEVICE_DISCONNECTED:
     return "USB device disconnected during transfer";
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   case SCANNER_DIAGNOSTIC_LIBUSB_BULK_FAILED:
   case SCANNER_DIAGNOSTIC_LIBUSB_BULK_FAILED_WITH_TRANSFER:
     return "libusb_bulk_transfer failed";
@@ -532,18 +552,45 @@ auto validate_arguments(const std::vector<std::string>& args,
     return "libusb context initialization failed";
   case SCANNER_DIAGNOSTIC_LIBUSB_DEVICE_LIST_FAILED:
     return "libusb_get_device_list failed";
+#endif
   case SCANNER_DIAGNOSTIC_USB_NO_MATCHING_DEVICE:
     return "no matching openable USB device with bulk endpoints was found";
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   case SCANNER_DIAGNOSTIC_LIBUSB_RESET_FAILED:
     return "libusb_reset_device failed";
+#endif
   case SCANNER_DIAGNOSTIC_USB_WRITE_TOO_LARGE:
-    return "bulk write exceeds libusb size limit";
+    return "bulk write exceeds transport size limit";
   case SCANNER_DIAGNOSTIC_USB_READ_TOO_LARGE:
-    return "bulk read exceeds libusb size limit";
+    return "bulk read exceeds transport size limit";
   case SCANNER_DIAGNOSTIC_USB_NEGATIVE_TIMEOUT:
     return "bulk transfer timeout is negative";
   case SCANNER_DIAGNOSTIC_USB_HOST_BUFFER_TOO_LARGE:
-    return "bulk read exceeds libusb host buffer limit";
+    return "bulk read exceeds transport host buffer limit";
+#if SCANNER_TRANSPORT_SUPPORTS_USBSCAN
+  case SCANNER_DIAGNOSTIC_USBSCAN_ENUMERATION_FAILED:
+    return "usbscan still-image device enumeration failed";
+  case SCANNER_DIAGNOSTIC_USBSCAN_OPEN_FAILED:
+    return "unable to open the usbscan device interface";
+  case SCANNER_DIAGNOSTIC_USBSCAN_DESCRIPTOR_FAILED:
+    return "usbscan device descriptor query failed";
+  case SCANNER_DIAGNOSTIC_USBSCAN_PIPE_CONFIGURATION_FAILED:
+    return "usbscan pipe configuration query failed";
+  case SCANNER_DIAGNOSTIC_USBSCAN_TIMEOUT_FAILED:
+    return "usbscan transfer timeout configuration failed";
+  case SCANNER_DIAGNOSTIC_USBSCAN_BULK_READ_FAILED:
+    return "usbscan bulk read failed";
+  case SCANNER_DIAGNOSTIC_USBSCAN_BULK_WRITE_FAILED:
+    return "usbscan bulk write failed";
+  case SCANNER_DIAGNOSTIC_USBSCAN_BULK_TIMEOUT:
+    return "usbscan bulk transfer timed out";
+  case SCANNER_DIAGNOSTIC_USBSCAN_BULK_CANCELLED:
+    return "operation cancelled by caller";
+  case SCANNER_DIAGNOSTIC_USBSCAN_RESET_UNSUPPORTED:
+    return "usbscan does not support device reset";
+  case SCANNER_DIAGNOSTIC_USBSCAN_CANCEL_FAILED:
+    return "usbscan cancellation request failed";
+#endif
   case SCANNER_DIAGNOSTIC_INVALID_OUTPUT_VIEW_POINTER:
     return "output view pointer must not be null";
   case SCANNER_DIAGNOSTIC_INVALID_SCAN_OPTIONS_POINTER:
@@ -616,7 +663,7 @@ auto validate_arguments(const std::vector<std::string>& args,
   return "unknown";
 }
 
-[[nodiscard]] auto format_core_error(const core::Error& error) -> std::string {
+[[nodiscard]] auto format_core_error_text(const core::Error& error) -> std::string {
   std::string detail;
   std::visit(
     [&detail]<typename Payload>(const Payload& payload) -> auto {
@@ -625,11 +672,13 @@ auto validate_arguments(const std::vector<std::string>& args,
         detail = std::format(": {}", payload.value);
       } else if constexpr (std::is_same_v<Value, core::SizePayload>) {
         detail = std::format(" (expected {}, actual {})", payload.expected, payload.actual);
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
       } else if constexpr (std::is_same_v<Value, core::LibusbPayload>) {
         detail = std::format(
           " (libusb {}, operation {})", payload.error_code, usb_operation_name(payload.operation));
+#endif
       } else if constexpr (std::is_same_v<Value, core::UsbTransferPayload>) {
-        detail = std::format(" (direction {}, timeout {} ms, libusb {})",
+        detail = std::format(" (direction {}, timeout {} ms, transport error {})",
                              usb_direction_name(payload.direction),
                              payload.timeout_ms,
                              payload.error_code);
@@ -668,11 +717,24 @@ auto validate_arguments(const std::vector<std::string>& args,
           detail +=
             std::format(", actual {:04X}:{:04X}", payload.actual_vendor_id, payload.actual_product_id);
         }
-        detail += std::format(
-          ", last {} (libusb {})", usb_operation_name(payload.last_operation), payload.last_error_code);
+        detail += std::format(", last {} (transport error {})",
+                              usb_operation_name(payload.last_operation),
+                              payload.last_error_code);
         detail += ')';
       } else if constexpr (std::is_same_v<Value, core::PlatformErrorPayload>) {
         detail = std::format(" (platform error {})", payload.code);
+      } else if constexpr (std::is_same_v<Value, core::AllowedValuesPayload>) {
+        std::string allowed = "{";
+        bool first = true;
+        for (const auto value : payload.values) {
+          if (!first) {
+            allowed += ", ";
+          }
+          first = false;
+          allowed += std::to_string(value);
+        }
+        allowed += '}';
+        detail = std::format(" (value {}, allowed values {})", payload.value, allowed);
       }
     },
     error.payload);
@@ -684,7 +746,7 @@ auto validate_arguments(const std::vector<std::string>& args,
 }
 
 [[nodiscard]] auto to_cli_error(const core::Error& error) -> Error {
-  return Error{.status = error.status, .message = format_core_error(error)};
+  return Error{.status = error.status, .message = format_core_error_text(error)};
 }
 
 auto print_error(const Error& error) -> int {
@@ -693,7 +755,7 @@ auto print_error(const Error& error) -> int {
 }
 
 auto print_error(const core::Error& error) -> int {
-  std::println(stderr, "error [{}]: {}", status_name(error.status), format_core_error(error));
+  std::println(stderr, "error [{}]: {}", status_name(error.status), format_core_error_text(error));
   return 1;
 }
 
@@ -1815,12 +1877,14 @@ auto run_list(const std::vector<std::string>& args, const PlatformServices& serv
     return 1;
   }
   const bool reference = has_flag(args, "--reference");
-  if (!has_transport_backend(services, SCANNER_TRANSPORT_BACKEND_LIBUSB) || !services.enumerate_devices) {
-    std::println(stderr, "error: libusb transport backend is not available");
+  const auto backend = selected_real_transport_backend(services);
+  if (!backend || !services.enumerate_devices) {
+    std::println(stderr, "error: native transport backend is not available");
     return 1;
   }
   const auto devices =
-    services.enumerate_devices(core::detail::kV30SeVendorId,
+    services.enumerate_devices(*backend,
+                               core::detail::kV30SeVendorId,
                                reference ? core::detail::kReferenceProductId : core::detail::kV30SeProductId);
   if (!devices) {
     return print_error(devices.error());
@@ -1864,11 +1928,12 @@ auto run_info(const std::vector<std::string>& args, const PlatformServices& serv
   std::println("Configured capability: {}, PID 0x{:04X}",
                reference ? "GT-F720 reference" : "Perfection V30 SE",
                reference ? core::detail::kReferenceProductId : core::detail::kV30SeProductId);
-  if (!has_transport_backend(services, SCANNER_TRANSPORT_BACKEND_LIBUSB) || !services.create_transport) {
-    std::println(stderr, "error: libusb transport backend is not available");
+  const auto backend = selected_real_transport_backend(services);
+  if (!backend || !services.create_transport) {
+    std::println(stderr, "error: native transport backend is not available");
     return 1;
   }
-  auto transport = services.create_transport(SCANNER_TRANSPORT_BACKEND_LIBUSB);
+  auto transport = services.create_transport(*backend);
   if (!transport) {
     std::println(stderr, "error: transport backend returned null");
     return 1;
@@ -2176,6 +2241,14 @@ auto run_papers(const std::vector<std::string>& args, const PlatformServices& se
 }
 } // namespace
 
+namespace detail {
+
+auto format_core_error(const core::Error& error) -> std::string {
+  return format_core_error_text(error);
+}
+
+} // namespace detail
+
 auto builtin_papers() -> std::vector<PaperSpec> {
   std::vector<PaperSpec> result;
   result.reserve(core::defaults::kBuiltinPapers.size());
@@ -2296,18 +2369,19 @@ auto run_cli(const std::vector<std::string>& args, const PlatformServices& servi
   }
   const std::string_view command = args.front();
   const std::vector rest(args.begin() + 1, args.end());
+  const auto native_backend = selected_real_transport_backend(services);
   try {
-    if (command == "list" && has_transport_backend(services, SCANNER_TRANSPORT_BACKEND_LIBUSB)) {
+    if (command == "list" && native_backend) {
       return run_list(rest, services);
     }
-    if (command == "info" && has_transport_backend(services, SCANNER_TRANSPORT_BACKEND_LIBUSB)) {
+    if (command == "info" && native_backend) {
       return run_info(rest, services);
     }
     if (command == "mock-scan" && has_transport_backend(services, SCANNER_TRANSPORT_BACKEND_MOCK)) {
       return run_scan(rest, services, SCANNER_TRANSPORT_BACKEND_MOCK);
     }
-    if (command == "scan" && has_transport_backend(services, SCANNER_TRANSPORT_BACKEND_LIBUSB)) {
-      return run_scan(rest, services, SCANNER_TRANSPORT_BACKEND_LIBUSB);
+    if (command == "scan" && native_backend) {
+      return run_scan(rest, services, *native_backend);
     }
     if (command == "papers") {
       return run_papers(rest, services);
@@ -2327,15 +2401,16 @@ auto run_cli(const std::vector<std::string>& args, const PlatformServices& servi
 void print_usage(const PlatformServices& services) {
   std::print("Epson Perfection V30 SE scanner core CLI\n\n"
              "Commands:\n");
-  if (has_transport_backend(services, SCANNER_TRANSPORT_BACKEND_LIBUSB)) {
+  const bool has_native_backend = selected_real_transport_backend(services).has_value();
+  if (has_native_backend) {
     std::print("  list [--reference]                  Enumerate USB scanners\n"
                "  info [--reference] [--firmware F]   Open a device and print capabilities/status\n");
   }
   if (has_transport_backend(services, SCANNER_TRANSPORT_BACKEND_MOCK)) {
     std::print("  mock-scan --output FILE [options]   End-to-end capture using the in-memory mock\n");
   }
-  if (has_transport_backend(services, SCANNER_TRANSPORT_BACKEND_LIBUSB)) {
-    std::print("  scan --output FILE [options]        Capture a real libusb device\n");
+  if (has_native_backend) {
+    std::print("  scan --output FILE [options]        Capture a real USB device\n");
   }
   std::print("  papers [list]                       List built-in/system/custom paper sizes\n"
              "  papers add NAME WIDTHxHEIGHT[mm]    Save a custom paper size to app persistence\n"

@@ -21,6 +21,6 @@ set_target_properties(scanner_transport_mock PROPERTIES
     CXX_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
 )
-if (NOT SCANNER_ENABLE_MOCK)
+if (NOT SCANNER_HAVE_MOCK)
     set_target_properties(scanner_transport_mock PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()

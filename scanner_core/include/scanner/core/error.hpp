@@ -2,11 +2,14 @@
 #define SCANNER_SCANNER_CORE_INCLUDE_SCANNER_CORE_ERROR_HPP
 
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_transport_support.h"
 
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -23,13 +26,15 @@ struct SizePayload {
   std::uint64_t actual{0};
 };
 
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
 /** @brief Numeric libusb error code and the operation that returned it. */
 struct LibusbPayload {
   scanner_usb_operation operation{SCANNER_USB_OPERATION_NONE};
   std::int32_t error_code{0};
 };
+#endif
 
-/** @brief Bulk-transfer context, optionally producing no libusb call. */
+/** @brief Bulk-transfer context, optionally producing no transport call. */
 struct UsbTransferPayload {
   scanner_usb_direction direction{SCANNER_USB_DIRECTION_NONE};
   std::int64_t timeout_ms{0};
@@ -92,13 +97,21 @@ struct PlatformErrorPayload {
 };
 
 /**
- * @brief Type-safe diagnostic payload.
- * @details Variant alternative order intentionally matches scanner_diagnostic_payload_kind.
+ * @brief Invalid discrete integer value and a borrowed immutable legal-value set.
+ * @details values must reference static-lifetime storage; the payload does not own or copy it.
  */
+struct AllowedValuesPayload {
+  std::int64_t value{0};
+  std::span<const std::int64_t> values;
+};
+
+/** @brief Type-safe diagnostic payload with only target-platform backend alternatives. */
 using DiagnosticPayload = std::variant<std::monostate,
                                        PathPayload,
                                        SizePayload,
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
                                        LibusbPayload,
+#endif
                                        UsbTransferPayload,
                                        RangePayload,
                                        ImagePayload,
@@ -106,10 +119,8 @@ using DiagnosticPayload = std::variant<std::monostate,
                                        ProtocolPayload,
                                        RowsPayload,
                                        UsbDevicePayload,
-                                       PlatformErrorPayload>;
-
-static_assert(std::variant_size_v<DiagnosticPayload> ==
-              static_cast<std::size_t>(SCANNER_DIAGNOSTIC_PAYLOAD_PLATFORM) + 1U);
+                                       PlatformErrorPayload,
+                                       AllowedValuesPayload>;
 
 /** @brief Operation failure carrying a stable status, diagnostic ID, and typed payload. */
 struct Error {
@@ -128,7 +139,43 @@ template <typename T> using Result = std::expected<T, Error>;
  */
 [[nodiscard]] inline auto diagnostic_payload_kind(const DiagnosticPayload& payload) noexcept
   -> scanner_diagnostic_payload_kind {
-  return static_cast<scanner_diagnostic_payload_kind>(payload.index());
+  return std::visit(
+    []<typename Payload>(const Payload&) noexcept -> scanner_diagnostic_payload_kind {
+      using Value = std::decay_t<Payload>;
+      if constexpr (std::is_same_v<Value, std::monostate>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_NONE;
+      } else if constexpr (std::is_same_v<Value, PathPayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_PATH;
+      } else if constexpr (std::is_same_v<Value, SizePayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_SIZE;
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
+      } else if constexpr (std::is_same_v<Value, LibusbPayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_LIBUSB;
+#endif
+      } else if constexpr (std::is_same_v<Value, UsbTransferPayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_USB_TRANSFER;
+      } else if constexpr (std::is_same_v<Value, RangePayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_RANGE;
+      } else if constexpr (std::is_same_v<Value, ImagePayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_IMAGE;
+      } else if constexpr (std::is_same_v<Value, ScanGeometryPayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_SCAN_GEOMETRY;
+      } else if constexpr (std::is_same_v<Value, ProtocolPayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_PROTOCOL;
+      } else if constexpr (std::is_same_v<Value, RowsPayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_ROWS;
+      } else if constexpr (std::is_same_v<Value, UsbDevicePayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_USB_DEVICE;
+      } else if constexpr (std::is_same_v<Value, PlatformErrorPayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_PLATFORM;
+      } else if constexpr (std::is_same_v<Value, AllowedValuesPayload>) {
+        return SCANNER_DIAGNOSTIC_PAYLOAD_ALLOWED_VALUES;
+      } else {
+        static_assert(!std::is_same_v<Value, Value>, "unhandled DiagnosticPayload alternative");
+        return SCANNER_DIAGNOSTIC_PAYLOAD_NONE;
+      }
+    },
+    payload);
 }
 
 /**
@@ -169,6 +216,7 @@ make_error(const scanner_status status, const scanner_diagnostic_id id, Diagnost
   return make_error(status, id, SizePayload{.expected = expected, .actual = actual});
 }
 
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
 /** @brief Constructs an error with a libusb operation and numeric result code. */
 [[nodiscard]] inline auto make_libusb_error(const scanner_status status,
                                             const scanner_diagnostic_id id,
@@ -176,6 +224,7 @@ make_error(const scanner_status status, const scanner_diagnostic_id id, Diagnost
                                             const std::int32_t error_code) noexcept -> Error {
   return make_error(status, id, LibusbPayload{.operation = operation, .error_code = error_code});
 }
+#endif
 
 /** @brief Constructs an error with a directional USB transfer context. */
 [[nodiscard]] inline auto make_transfer_error(const scanner_status status,
@@ -203,6 +252,15 @@ make_error(const scanner_status status, const scanner_diagnostic_id id, Diagnost
                                            const bool bounded = false) noexcept -> Error {
   return make_error(
     status, id, RangePayload{.value = value, .minimum = minimum, .maximum = maximum, .bounded = bounded});
+}
+
+/** @brief Constructs an error with a discrete invalid value and borrowed static allowed values. */
+[[nodiscard]] inline auto make_allowed_values_error(const scanner_status status,
+                                                    const scanner_diagnostic_id id,
+                                                    const std::int64_t value,
+                                                    const std::span<const std::int64_t> values) noexcept
+  -> Error {
+  return make_error(status, id, AllowedValuesPayload{.value = value, .values = values});
 }
 
 /** @brief Constructs an error with image geometry. */

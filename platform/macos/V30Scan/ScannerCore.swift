@@ -90,6 +90,7 @@ enum ScannerDiagnosticPayload: Sendable, Equatable {
     lastErrorCode: Int32
   )
   case platform(code: Int64)
+  case allowedValues(value: Int64, values: [Int64])
 }
 
 struct ScannerDiagnostic: Sendable, Equatable {
@@ -172,6 +173,17 @@ private func copyDiagnostic(_ raw: scanner_diagnostic, ownedText: UnsafeMutableP
     )
   case .platform:
     payload = .platform(code: raw.platform.code)
+  case .allowedValues:
+    let rawValues = raw.allowed_values
+    let count = rawValues.count
+    if count == 0 {
+      payload = .allowedValues(value: rawValues.value, values: [])
+    } else if count > 0, let values = rawValues.values {
+      let copied = Array(UnsafeBufferPointer(start: values, count: count))
+      payload = .allowedValues(value: rawValues.value, values: copied)
+    } else {
+      payload = .none
+    }
   }
   return ScannerDiagnostic(id: raw.id, payload: payload)
 }

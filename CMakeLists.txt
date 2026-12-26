@@ -15,8 +15,49 @@ set(CMAKE_C_EXTENSIONS OFF)
 
 include(CTest)
 
-option(SCANNER_ENABLE_LIBUSB "Build the libusb transport backend" ON)
+# Target-platform transport support policy. This is a project support set, not an OS capability
+# claim, and is independent from build inclusion and default backend selection.
+set(SCANNER_TRANSPORT_SUPPORTS_MOCK ON)
+if (WIN32)
+    set(SCANNER_TRANSPORT_SUPPORTS_LIBUSB OFF)
+    set(SCANNER_TRANSPORT_SUPPORTS_USBSCAN ON)
+elseif (APPLE OR UNIX)
+    set(SCANNER_TRANSPORT_SUPPORTS_LIBUSB ON)
+    set(SCANNER_TRANSPORT_SUPPORTS_USBSCAN OFF)
+else()
+    message(FATAL_ERROR "Unsupported target platform for the scanner transport support policy")
+endif()
+
 option(SCANNER_ENABLE_MOCK "Build the in-memory mock transport backend" ON)
+option(SCANNER_ENABLE_LIBUSB "Build the libusb transport backend when supported by the target"
+       ${SCANNER_TRANSPORT_SUPPORTS_LIBUSB})
+option(SCANNER_ENABLE_USBSCAN "Build the usbscan transport backend when supported by the target"
+       ${SCANNER_TRANSPORT_SUPPORTS_USBSCAN})
+
+if (SCANNER_ENABLE_LIBUSB AND NOT SCANNER_TRANSPORT_SUPPORTS_LIBUSB)
+    message(FATAL_ERROR
+        "SCANNER_ENABLE_LIBUSB=ON violates this target's transport support policy "
+        "(SCANNER_TRANSPORT_SUPPORTS_LIBUSB=OFF)")
+endif()
+if (SCANNER_ENABLE_USBSCAN AND NOT SCANNER_TRANSPORT_SUPPORTS_USBSCAN)
+    message(FATAL_ERROR
+        "SCANNER_ENABLE_USBSCAN=ON violates this target's transport support policy "
+        "(SCANNER_TRANSPORT_SUPPORTS_USBSCAN=OFF)")
+endif()
+
+# Actual implementations included in product targets by this configuration. HAVE is always a
+# subset of the target platform support set after the validation above.
+set(SCANNER_HAVE_MOCK ${SCANNER_ENABLE_MOCK})
+set(SCANNER_HAVE_LIBUSB ${SCANNER_ENABLE_LIBUSB})
+set(SCANNER_HAVE_USBSCAN ${SCANNER_ENABLE_USBSCAN})
+
+function(scanner_apply_transport_build_definitions target)
+    target_compile_definitions(${target} PRIVATE
+        SCANNER_HAVE_MOCK=$<BOOL:${SCANNER_HAVE_MOCK}>
+        SCANNER_HAVE_LIBUSB=$<BOOL:${SCANNER_HAVE_LIBUSB}>
+        SCANNER_HAVE_USBSCAN=$<BOOL:${SCANNER_HAVE_USBSCAN}>
+    )
+endfunction()
 option(SCANNER_BUILD_CLI "Build the scanner CLI" ON)
 option(SCANNER_GPU_METAL "Build the Metal GPU image-processing backend" ${APPLE})
 
@@ -53,7 +94,7 @@ if (NOT TARGET PNG::PNG)
     )
 endif()
 
-if (SCANNER_ENABLE_LIBUSB)
+if (SCANNER_HAVE_LIBUSB)
     find_path(SCANNER_LIBUSB_INCLUDE_DIR
         NAMES libusb.h
         PATH_SUFFIXES libusb-1.0
@@ -104,13 +145,16 @@ target_compile_options(scanner_warnings INTERFACE
 
 add_subdirectory(scanner_core)
 add_subdirectory(scanner_transport/mock)
-if (SCANNER_ENABLE_LIBUSB)
+if (SCANNER_HAVE_LIBUSB)
     add_subdirectory(scanner_transport/libusb)
+endif()
+if (SCANNER_HAVE_USBSCAN)
+    add_subdirectory(scanner_transport/usbscan)
 endif()
 add_subdirectory(scanner_transport/registry)
 if (SCANNER_BUILD_CLI)
     add_subdirectory(scanner_cli)
-    if (APPLE AND SCANNER_ENABLE_LIBUSB)
+    if (APPLE)
         add_subdirectory(platform/macos/cli)
     endif()
 endif()

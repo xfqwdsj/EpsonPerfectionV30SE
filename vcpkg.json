@@ -5,7 +5,8 @@
   "dependencies": [
     {
       "name": "libusb",
-      "default-features": false
+      "default-features": false,
+      "platform": "!windows"
     },
     "lcms",
     "libpng"

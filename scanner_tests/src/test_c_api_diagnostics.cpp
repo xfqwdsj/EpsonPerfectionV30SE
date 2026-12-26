@@ -4,6 +4,7 @@
 #include "scanner/core/firmware.hpp"
 #include "scanner/scanner_c_api.h"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_transport_support.h"
 #include "test_support.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <span>
 #include <string>
 #include <thread>
 
@@ -20,20 +22,49 @@ using namespace scanner_test;
 
 using scanner::core::FirmwarePolicy;
 
+namespace {
+
+#if SCANNER_TRANSPORT_SUPPORTS_USBSCAN
+constexpr std::array<std::int64_t, 2U> kAllowedTransportBackendIds{0, 2};
+#else
+constexpr std::array<std::int64_t, 2U> kAllowedTransportBackendIds{0, 1};
+#endif
+
+void expect_invalid_transport_backend(scanner_result result,
+                                      const std::int64_t expected_value,
+                                      scanner_handle* const handle) {
+  EXPECT_EQ(result.status, SCANNER_STATUS_INVALID_ARGUMENT);
+  EXPECT_EQ(result.diagnostic.id, SCANNER_DIAGNOSTIC_INVALID_BACKEND_KIND);
+  EXPECT_EQ(result.diagnostic.payload_kind, SCANNER_DIAGNOSTIC_PAYLOAD_ALLOWED_VALUES);
+  EXPECT_EQ(result.diagnostic.allowed_values.value, expected_value);
+  EXPECT_EQ(result.diagnostic.allowed_values.count, kAllowedTransportBackendIds.size());
+  EXPECT_TRUE(result.diagnostic.allowed_values.values != nullptr);
+  if (result.diagnostic.allowed_values.values != nullptr) {
+    const std::span actual{result.diagnostic.allowed_values.values, result.diagnostic.allowed_values.count};
+    EXPECT_TRUE(std::ranges::equal(actual, kAllowedTransportBackendIds));
+  }
+  EXPECT_EQ(handle, nullptr);
+  scanner_result_free(&result);
+  EXPECT_EQ(result.status, SCANNER_STATUS_OK);
+  EXPECT_EQ(result.diagnostic.id, SCANNER_DIAGNOSTIC_NONE);
+  EXPECT_EQ(result.diagnostic.payload_kind, SCANNER_DIAGNOSTIC_PAYLOAD_NONE);
+  EXPECT_EQ(result.diagnostic.allowed_values.values, nullptr);
+  EXPECT_EQ(result.diagnostic.allowed_values.count, std::size_t{0});
+  scanner_result_free(&result);
+}
+
+} // namespace
+
 void test_c_api_diagnostics() {
   scanner_handle* handle = nullptr;
-  auto invalid_backend = scanner_handle_create(99, nullptr, 0, &handle);
-  EXPECT_EQ(invalid_backend.status, SCANNER_STATUS_INVALID_ARGUMENT);
-  EXPECT_EQ(invalid_backend.diagnostic.id, SCANNER_DIAGNOSTIC_INVALID_BACKEND_KIND);
-  EXPECT_EQ(invalid_backend.diagnostic.payload_kind, SCANNER_DIAGNOSTIC_PAYLOAD_RANGE);
-  EXPECT_TRUE(invalid_backend.diagnostic.range.bounded != 0);
-  EXPECT_EQ(invalid_backend.diagnostic.range.value, 99.0);
-  EXPECT_EQ(invalid_backend.diagnostic.range.minimum, 0.0);
-  EXPECT_EQ(invalid_backend.diagnostic.range.maximum, 1.0);
-  scanner_result_free(&invalid_backend);
-  EXPECT_EQ(invalid_backend.status, SCANNER_STATUS_OK);
-  EXPECT_EQ(invalid_backend.diagnostic.id, SCANNER_DIAGNOSTIC_NONE);
-  scanner_result_free(&invalid_backend);
+  expect_invalid_transport_backend(scanner_handle_create(99, nullptr, 0, &handle), 99, handle);
+  handle = nullptr;
+  constexpr int unsupported_platform_backend = SCANNER_TRANSPORT_SUPPORTS_USBSCAN ? 1 : 2;
+  expect_invalid_transport_backend(scanner_handle_create(unsupported_platform_backend, nullptr, 0, &handle),
+                                   unsupported_platform_backend,
+                                   handle);
+  handle = nullptr;
+  expect_invalid_transport_backend(scanner_handle_create(-1, nullptr, 0, &handle), -1, handle);
 
   constexpr std::array<std::uint8_t, 12> source_pixels{
     100,

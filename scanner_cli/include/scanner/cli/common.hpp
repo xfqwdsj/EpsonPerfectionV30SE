@@ -39,7 +39,8 @@ struct PaperSpec {
 struct PlatformServices {
   std::function<bool(scanner_transport_backend)> transport_backend_available;
   std::function<std::shared_ptr<core::Transport>(scanner_transport_backend)> create_transport;
-  std::function<core::Result<std::vector<core::UsbDeviceInfo>>(std::uint16_t, std::uint16_t)>
+  std::function<core::Result<std::vector<core::UsbDeviceInfo>>(
+    scanner_transport_backend, std::uint16_t, std::uint16_t)>
     enumerate_devices;
   std::function<std::vector<PaperSpec>()> system_papers;
   std::function<std::filesystem::path()> app_data_directory;

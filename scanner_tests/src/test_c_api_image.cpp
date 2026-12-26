@@ -3,6 +3,7 @@
 
 #include "scanner/scanner_c_api.h"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_transport_support.h"
 #include "test_support.hpp"
 
 #include <algorithm>
@@ -64,7 +65,13 @@ void test_c_api_image_processing() {
     EXPECT_EQ(defaults->custom_output_width, 0U);
     EXPECT_EQ(defaults->custom_output_height, 0U);
     EXPECT_EQ(defaults->processing_backend, SCANNER_PROCESSING_BACKEND_AUTO);
+#if SCANNER_TRANSPORT_SUPPORTS_USBSCAN
+    EXPECT_EQ(defaults->transport_backend, SCANNER_TRANSPORT_BACKEND_USBSCAN);
+#elif SCANNER_TRANSPORT_SUPPORTS_LIBUSB
     EXPECT_EQ(defaults->transport_backend, SCANNER_TRANSPORT_BACKEND_LIBUSB);
+#else
+    EXPECT_EQ(defaults->transport_backend, SCANNER_TRANSPORT_BACKEND_MOCK);
+#endif
     EXPECT_EQ(defaults->remember_history, 1U);
     EXPECT_EQ(defaults->postprocess.crop_enabled, 1U);
     EXPECT_EQ(defaults->postprocess.scale_mode, static_cast<std::uint32_t>(SCANNER_SCALE_FILL));

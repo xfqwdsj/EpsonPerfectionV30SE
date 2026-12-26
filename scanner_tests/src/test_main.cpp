@@ -37,7 +37,7 @@ auto main(const int argc, char* const* argv) -> int {
     test_c_api_diagnostics();
 #if SCANNER_HAVE_CLI_COMMON
     test_cli_custom_paper_persistence();
-#if SCANNER_ENABLE_MOCK
+#if SCANNER_HAVE_MOCK
     test_cli_recipe_persistence_and_diagnostics();
 #endif
 #endif

@@ -17,6 +17,7 @@ using std::uint8_t;
 #endif
 
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_transport_support.h"
 
 // Fixed C ABI buffer capacities; C headers cannot use constexpr declarations.
 // NOLINTNEXTLINE(cppcoreguidelines-macro-to-enum,modernize-macro-to-enum,cppcoreguidelines-macro-usage)
@@ -87,10 +88,15 @@ typedef enum scanner_processing_backend { // NOLINT(cppcoreguidelines-use-enum-c
   SCANNER_PROCESSING_BACKEND_METAL = 2,
 } scanner_processing_backend;
 
-typedef enum scanner_transport_backend { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains
-                                         // unscoped.
+// NOLINTNEXTLINE(cppcoreguidelines-use-enum-class) -- fixed-width C ABI enum remains unscoped.
+typedef enum scanner_transport_backend : uint32_t {
   SCANNER_TRANSPORT_BACKEND_MOCK = 0,
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_TRANSPORT_BACKEND_LIBUSB = 1,
+#endif
+#if SCANNER_TRANSPORT_SUPPORTS_USBSCAN
+  SCANNER_TRANSPORT_BACKEND_USBSCAN = 2,
+#endif
 } scanner_transport_backend;
 
 typedef enum scanner_scan_flag { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains unscoped.
@@ -250,8 +256,9 @@ typedef struct scanner_defaults {
   uint32_t custom_output_width;                  /* Custom output width in pixels; default zero. */
   uint32_t custom_output_height;                 /* Custom output height in pixels; default zero. */
   scanner_processing_backend processing_backend; /* Default image-processing backend. */
-  scanner_transport_backend transport_backend;   /* Default transport backend. */
-  uint32_t remember_history;                     /* Non-zero retains scan history. */
+  scanner_transport_backend
+    transport_backend;       /* Preferred platform transport backend; mock is never an implicit fallback. */
+  uint32_t remember_history; /* Non-zero retains scan history. */
 } scanner_defaults;
 
 /* Called synchronously on the scan thread. `progress` is valid only during the callback. */
@@ -261,10 +268,13 @@ typedef int (*scanner_cancel_callback)(void* user_data);
 
 /**
  * @brief Creates a device handle with an independent configuration.
- * @details backend_kind uses stable scanner_transport_backend values: 0 is the in-memory mock
- * backend and 1 is the registered libusb backend. The selected backend must be installed in the
- * core registry before this call; use the registry layer's try-install/status contract when
- * authorization or build availability needs to be queried. firmware_path is optional, must be
+ * @details backend_kind must be a scanner_transport_backend value supported on the target
+ * platform; stable IDs remain mock=0, libusb=1, and usbscan=2 where supported. Unsupported or
+ * unknown numeric values return SCANNER_STATUS_INVALID_ARGUMENT with an ALLOWED_VALUES payload
+ * containing the target platform's exact legal ID set. A supported backend that is not
+ * registered in this process returns SCANNER_STATUS_NOT_SUPPORTED. The selected backend must be
+ * installed in the core registry before this call; use the registry layer's try-install/status
+ * contract when authorization or build availability needs to be queried. firmware_path is optional, must be
  * NUL-terminated UTF-8 when non-NULL, and is copied during this call; the caller may release it
  * immediately afterward. On any returned failure, *out_handle is set to NULL (when out_handle is
  * non-NULL). The returned handle is owned by the caller and must be released exactly once with

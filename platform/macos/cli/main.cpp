@@ -3,7 +3,10 @@
 #include "scanner/core/transport.hpp"
 #include "scanner/scanner_c_api.h"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_transport_support.h"
+#if SCANNER_HAVE_LIBUSB
 #include "scanner/transport/libusb_transport.hpp"
+#endif
 #include "scanner/transport/registry.hpp"
 #include "scanner/transport/registry_c_api.h"
 
@@ -17,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <print>
@@ -33,7 +37,9 @@ constexpr double kPointsPerInch = 72.0;
 constexpr std::size_t kPasswdBufferBytes = 16'384U;
 constexpr std::array kTransportBackends{
   SCANNER_TRANSPORT_BACKEND_MOCK,
+#if SCANNER_HAVE_LIBUSB
   SCANNER_TRANSPORT_BACKEND_LIBUSB,
+#endif
 };
 
 [[nodiscard]] auto report_fatal(const char* const prefix, const char* const detail) noexcept -> int {
@@ -61,6 +67,31 @@ void install_backends() {
     auto result = scanner_transport_backend_try_install(backend, &info);
     scanner_result_free(&result);
   }
+}
+
+[[nodiscard]] auto unsupported_enumerate_result()
+  -> scanner::core::Result<std::vector<scanner::core::UsbDeviceInfo>> {
+  return std::unexpected(
+    scanner::core::make_error(SCANNER_STATUS_NOT_SUPPORTED, SCANNER_DIAGNOSTIC_BACKEND_FACTORY_MISSING));
+}
+
+[[nodiscard]] auto enumerate_devices(const scanner_transport_backend backend,
+                                     [[maybe_unused]] const std::uint16_t vendor_id,
+                                     [[maybe_unused]] const std::uint16_t product_id)
+  -> scanner::core::Result<std::vector<scanner::core::UsbDeviceInfo>> {
+  switch (backend) {
+  case SCANNER_TRANSPORT_BACKEND_MOCK:
+    return unsupported_enumerate_result();
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
+  case SCANNER_TRANSPORT_BACKEND_LIBUSB:
+#if SCANNER_HAVE_LIBUSB
+    return scanner::transport::LibUsbTransport::enumerate(vendor_id, product_id);
+#else
+    return unsupported_enumerate_result();
+#endif
+#endif
+  }
+  return unsupported_enumerate_result();
 }
 
 auto to_utf8(const CFStringRef value) -> std::string {
@@ -197,11 +228,7 @@ auto main(const int argc, char** argv) -> int {
       [](const scanner_transport_backend backend) -> std::shared_ptr<scanner::core::Transport> {
       return scanner::transport::create_transport(backend);
     };
-    services.enumerate_devices =
-      [](const std::uint16_t vendor_id,
-         const std::uint16_t product_id) -> scanner::core::Result<std::vector<scanner::core::UsbDeviceInfo>> {
-      return scanner::transport::LibUsbTransport::enumerate(vendor_id, product_id);
-    };
+    services.enumerate_devices = enumerate_devices;
     services.system_papers = enumerate_system_papers;
     services.app_data_directory = application_support_directory;
     return scanner::cli::run_cli(args, services);

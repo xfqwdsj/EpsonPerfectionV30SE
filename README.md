@@ -19,6 +19,7 @@
 | `scanner_core/` | V30 SE 驱动、协议与扫描计划、固件校验、图像处理、C ABI 与稳定诊断。 |
 | `scanner_core/image/` | 独立图像目标：`scanner_image` 为 CPU 参考实现，`scanner_image_gpu` 提供共享编排与可编译加速后端。 |
 | `scanner_transport/libusb/` | 基于 libusb-1.0 的设备枚举、bulk 传输、超时、取消与只读枚举接口。 |
+| `scanner_transport/usbscan/` | Windows still-image 类驱动 `usbscan.sys` 的传输后端，保留系统扫描仪驱动绑定。 |
 | `scanner_transport/mock/` | 内存传输后端，用于无硬件测试和 Debug 演示。 |
 | `scanner_transport/registry/` | 按构建组合安装并查询传输后端，再按稳定后端枚举创建 `Transport`。 |
 | `scanner_cli/` | `scanner_cli_common` 平台无关命令层和通用薄前端 `scanner_cli`。 |
@@ -30,7 +31,7 @@
 
 ## 构建与测试
 
-依赖由 [vcpkg.json](vcpkg.json) 声明，包含 libusb、Little CMS、libpng，以及供 macOS 构建期生成着色器使用的 host `shader-slang`。依赖版本、feature 和传递依赖均以 manifest 与 CMake 配置为准。
+依赖由 [vcpkg.json](vcpkg.json) 声明，包含 Little CMS、libpng、非 Windows 平台的 libusb，以及供 macOS 构建期生成着色器使用的 host `shader-slang`。依赖版本、feature 和传递依赖均以 manifest 与 CMake 配置为准。
 
 仓库的共享 CMake 预设采用隐藏预设与本地用户预设组合。首次使用时：
 
@@ -44,7 +45,7 @@ cmake --build --preset dev-debug -j4
 ctest --preset dev-debug --output-on-failure
 ```
 
-Release 使用 `dev-release`。`debug` 预设启用 `SCANNER_ENABLE_MOCK`，`release` 预设关闭它；`SCANNER_ENABLE_LIBUSB` 独立控制 libusb 后端。各预设的具体取值以 [CMakePresets.json](CMakePresets.json) 为准。
+Release 使用 `dev-release`。`debug` 预设启用 `SCANNER_ENABLE_MOCK`，`release` 预设关闭它。公共头按目标平台声明项目支持的后端集合；`SCANNER_ENABLE_*` 选择本次实际包含的实现，`HAVE_*` 表示构建结果。默认真实传输后端偏好独立于平台支持集合和本次构建包含项。各预设的具体取值以 [CMakePresets.json](CMakePresets.json) 为准。
 
 macOS 默认启用 `SCANNER_GPU_METAL`，需要 vcpkg 提供的 host `slangc` 和 Xcode Metal 工具链。其他构建可将该选项设为 `OFF`，得到只使用 CPU 后端的核心。
 
@@ -52,7 +53,7 @@ macOS 默认启用 `SCANNER_GPU_METAL`，需要 vcpkg 提供的 host `slangc` �
 
 ## 命令行
 
-`scanner_cli_common` 实现平台无关命令；`scanner_cli` 是通用前端，`v30scan-macos-cli` 在 macOS 上额外注入 PrintCore 系统纸张和应用数据目录。后端命令根据当前链接的后端动态显示，未编译的后端不会出现在帮助中。
+`scanner_cli_common` 实现平台无关命令；`scanner_cli` 是通用前端，`v30scan-macos-cli` 在 macOS 上额外注入 PrintCore 系统纸张和应用数据目录。后端命令根据当前链接的后端动态显示，未编译的后端不会出现在帮助中。真实设备命令仅在真实传输后端可用时出现，不会因真实后端缺失而回落到 mock；内存后端通过独立的 `mock-scan` 显式选择。
 
 ```sh
 cmake --build --preset dev-debug
@@ -61,7 +62,8 @@ cmake --build --preset dev-debug
 ./cmake-build-debug/scanner_cli/scanner_cli mock-scan \
   --output mock.png --raw-output mock_raw.ppm
 
-# 真实设备需要 libusb 权限和合法的 Esfw8B.bin 固件
+# 真实设备需要可用的传输后端；设备未加载固件时再提供合法 Esfw8B.bin
+./cmake-build-debug/scanner_cli/scanner_cli scan --output scan.png
 ./cmake-build-debug/scanner_cli/scanner_cli scan \
   --firmware /path/to/Esfw8B.bin --output scan.png
 ```

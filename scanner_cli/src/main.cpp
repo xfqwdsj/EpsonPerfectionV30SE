@@ -3,17 +3,22 @@
 #include "scanner/core/transport.hpp"
 #include "scanner/scanner_c_api.h"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_transport_support.h"
 #include "scanner/transport/registry.hpp"
 #include "scanner/transport/registry_c_api.h"
 
 #if SCANNER_HAVE_LIBUSB
 #include "scanner/transport/libusb_transport.hpp"
 #endif
+#if SCANNER_HAVE_USBSCAN
+#include "scanner/transport/usbscan_transport.hpp"
+#endif
 
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <expected>
 #include <memory>
 #include <print>
 #include <span>
@@ -24,7 +29,12 @@ namespace {
 
 constexpr std::array kTransportBackends{
   SCANNER_TRANSPORT_BACKEND_MOCK,
+#if SCANNER_HAVE_LIBUSB
   SCANNER_TRANSPORT_BACKEND_LIBUSB,
+#endif
+#if SCANNER_HAVE_USBSCAN
+  SCANNER_TRANSPORT_BACKEND_USBSCAN,
+#endif
 };
 
 [[nodiscard]] auto report_fatal(const char* const prefix, const char* const detail) noexcept -> int {
@@ -54,6 +64,39 @@ void install_backends() {
   }
 }
 
+[[nodiscard]] auto unsupported_enumerate_result()
+  -> scanner::core::Result<std::vector<scanner::core::UsbDeviceInfo>> {
+  return std::unexpected(
+    scanner::core::make_error(SCANNER_STATUS_NOT_SUPPORTED, SCANNER_DIAGNOSTIC_BACKEND_FACTORY_MISSING));
+}
+
+[[nodiscard]] auto enumerate_devices(const scanner_transport_backend backend,
+                                     [[maybe_unused]] const std::uint16_t vendor_id,
+                                     [[maybe_unused]] const std::uint16_t product_id)
+  -> scanner::core::Result<std::vector<scanner::core::UsbDeviceInfo>> {
+  switch (backend) {
+  case SCANNER_TRANSPORT_BACKEND_MOCK:
+    return unsupported_enumerate_result();
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
+  case SCANNER_TRANSPORT_BACKEND_LIBUSB:
+#if SCANNER_HAVE_LIBUSB
+    return scanner::transport::LibUsbTransport::enumerate(vendor_id, product_id);
+#else
+    return unsupported_enumerate_result();
+#endif
+#endif
+#if SCANNER_TRANSPORT_SUPPORTS_USBSCAN
+  case SCANNER_TRANSPORT_BACKEND_USBSCAN:
+#if SCANNER_HAVE_USBSCAN
+    return scanner::transport::UsbScanTransport::enumerate(vendor_id, product_id);
+#else
+    return unsupported_enumerate_result();
+#endif
+#endif
+  }
+  return unsupported_enumerate_result();
+}
+
 } // namespace
 
 auto main(const int argc, char** argv) -> int {
@@ -72,13 +115,7 @@ auto main(const int argc, char** argv) -> int {
       [](const scanner_transport_backend backend) -> std::shared_ptr<scanner::core::Transport> {
       return scanner::transport::create_transport(backend);
     };
-#if SCANNER_HAVE_LIBUSB
-    services.enumerate_devices =
-      [](const std::uint16_t vendor_id,
-         const std::uint16_t product_id) -> scanner::core::Result<std::vector<scanner::core::UsbDeviceInfo>> {
-      return scanner::transport::LibUsbTransport::enumerate(vendor_id, product_id);
-    };
-#endif
+    services.enumerate_devices = enumerate_devices;
     return scanner::cli::run_cli(args, services);
   } catch (const std::exception& error) {
     return report_fatal("fatal", error.what());

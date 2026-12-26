@@ -1,5 +1,6 @@
 #include "scanner/core/error.hpp"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_transport_support.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -36,11 +37,13 @@ void fill_payload(const SizePayload& payload, scanner_result& result) noexcept {
   result.diagnostic.size = scanner_size_payload{.expected = payload.expected, .actual = payload.actual};
 }
 
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
 void fill_payload(const LibusbPayload& payload, scanner_result& result) noexcept {
   result.diagnostic.payload_kind = SCANNER_DIAGNOSTIC_PAYLOAD_LIBUSB;
   result.diagnostic.libusb =
     scanner_libusb_payload{.operation = payload.operation, .error_code = payload.error_code};
 }
+#endif
 
 void fill_payload(const UsbTransferPayload& payload, scanner_result& result) noexcept {
   result.diagnostic.payload_kind = SCANNER_DIAGNOSTIC_PAYLOAD_USB_TRANSFER;
@@ -116,6 +119,15 @@ void fill_payload(const PlatformErrorPayload& payload, scanner_result& result) n
   result.diagnostic.platform = scanner_platform_error_payload{.code = payload.code};
 }
 
+void fill_payload(const AllowedValuesPayload& payload, scanner_result& result) noexcept {
+  result.diagnostic.payload_kind = SCANNER_DIAGNOSTIC_PAYLOAD_ALLOWED_VALUES;
+  result.diagnostic.allowed_values = scanner_allowed_values_payload{
+    .value = payload.value,
+    .values = payload.values.data(),
+    .count = payload.values.size(),
+  };
+}
+
 } // namespace
 
 auto make_c_result(const Error& error) noexcept -> scanner_result {
@@ -127,8 +139,10 @@ auto make_c_result(const Error& error) noexcept -> scanner_result {
     fill_payload(*path_payload, result);
   } else if (const auto* const size_payload = std::get_if<SizePayload>(&error.payload)) {
     fill_payload(*size_payload, result);
+#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   } else if (const auto* const libusb_payload = std::get_if<LibusbPayload>(&error.payload)) {
     fill_payload(*libusb_payload, result);
+#endif
   } else if (const auto* const transfer_payload = std::get_if<UsbTransferPayload>(&error.payload)) {
     fill_payload(*transfer_payload, result);
   } else if (const auto* const range_payload = std::get_if<RangePayload>(&error.payload)) {
@@ -145,6 +159,8 @@ auto make_c_result(const Error& error) noexcept -> scanner_result {
     fill_payload(*device_payload, result);
   } else if (const auto* const platform_payload = std::get_if<PlatformErrorPayload>(&error.payload)) {
     fill_payload(*platform_payload, result);
+  } else if (const auto* const allowed_values_payload = std::get_if<AllowedValuesPayload>(&error.payload)) {
+    fill_payload(*allowed_values_payload, result);
   }
   return result;
 }

@@ -5,12 +5,16 @@
 #include "scanner/core/firmware.hpp"
 #include "scanner/scanner_c_api.h"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_transport_support.h"
 #include "test_support.hpp"
 #include <algorithm>
 #include <span>
 
 #if SCANNER_HAVE_LIBUSB
 #include "scanner/transport/libusb_c_api.h"
+#endif
+#if SCANNER_HAVE_USBSCAN
+#include "scanner/transport/usbscan_c_api.h"
 #endif
 
 #include <array>
@@ -75,6 +79,27 @@ void test_c_api() {
   EXPECT_EQ(result_status(scanner_handle_create(0, nullptr, 0, nullptr)), SCANNER_STATUS_INVALID_ARGUMENT);
   EXPECT_EQ(result_status(scanner_handle_create(99, nullptr, 0, &handle)), SCANNER_STATUS_INVALID_ARGUMENT);
   EXPECT_EQ(handle, nullptr);
+  constexpr int unsupported_platform_backend = SCANNER_TRANSPORT_SUPPORTS_USBSCAN ? 1 : 2;
+  EXPECT_EQ(result_status(scanner_handle_create(unsupported_platform_backend, nullptr, 0, &handle)),
+            SCANNER_STATUS_INVALID_ARGUMENT);
+  EXPECT_EQ(handle, nullptr);
+#if SCANNER_TRANSPORT_SUPPORTS_USBSCAN
+  scanner_handle* real_handle = nullptr;
+  const auto real_result = scanner_handle_create(SCANNER_TRANSPORT_BACKEND_USBSCAN, nullptr, 0, &real_handle);
+#elif SCANNER_TRANSPORT_SUPPORTS_LIBUSB
+  scanner_handle* real_handle = nullptr;
+  const auto real_result = scanner_handle_create(SCANNER_TRANSPORT_BACKEND_LIBUSB, nullptr, 0, &real_handle);
+#endif
+#if SCANNER_TRANSPORT_SUPPORTS_USBSCAN || SCANNER_TRANSPORT_SUPPORTS_LIBUSB
+  if constexpr (SCANNER_HAVE_USBSCAN != 0 || SCANNER_HAVE_LIBUSB != 0) {
+    EXPECT_EQ(result_status(real_result), SCANNER_STATUS_OK);
+    EXPECT_TRUE(real_handle != nullptr);
+  } else {
+    EXPECT_EQ(result_status(real_result), SCANNER_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(real_handle, nullptr);
+  }
+  scanner_handle_destroy(real_handle);
+#endif
   EXPECT_EQ(result_status(scanner_handle_create(0, nullptr, 0, &handle)), SCANNER_STATUS_OK);
   EXPECT_TRUE(handle != nullptr);
   if (handle == nullptr) {
@@ -289,5 +314,29 @@ void test_c_api() {
   EXPECT_EQ(result_status(scanner_libusb_enumerate_devices(0xFFFF, 0xFFFF, &probe, 1, &device_count)),
             SCANNER_STATUS_OK);
   EXPECT_EQ(device_count, std::size_t{0});
+#endif
+#if SCANNER_HAVE_USBSCAN
+  EXPECT_EQ(scanner_usbscan_install_transport_backend(), 0);
+  EXPECT_TRUE(
+    static_cast<bool>(scanner::core::registered_transport_factory(SCANNER_TRANSPORT_BACKEND_USBSCAN)));
+  scanner_handle* usbscan_handle = nullptr;
+  EXPECT_EQ(result_status(scanner_handle_create(2, nullptr, 0, &usbscan_handle)), SCANNER_STATUS_OK);
+  EXPECT_TRUE(usbscan_handle != nullptr);
+  scanner_handle_destroy(usbscan_handle);
+
+  std::size_t usbscan_count = 1;
+  EXPECT_EQ(result_status(scanner_usbscan_enumerate_devices(0xFFFF, 0xFFFF, nullptr, 0, nullptr)),
+            SCANNER_STATUS_INVALID_ARGUMENT);
+  EXPECT_EQ(result_status(scanner_usbscan_enumerate_devices(0xFFFF, 0xFFFF, nullptr, 1, &usbscan_count)),
+            SCANNER_STATUS_INVALID_ARGUMENT);
+  EXPECT_EQ(usbscan_count, std::size_t{0});
+  EXPECT_EQ(result_status(scanner_usbscan_enumerate_devices(0xFFFF, 0xFFFF, nullptr, 0, &usbscan_count)),
+            SCANNER_STATUS_OK);
+  EXPECT_EQ(usbscan_count, std::size_t{0});
+  scanner_usbscan_device_info usbscan_probe{};
+  EXPECT_EQ(
+    result_status(scanner_usbscan_enumerate_devices(0xFFFF, 0xFFFF, &usbscan_probe, 1, &usbscan_count)),
+    SCANNER_STATUS_OK);
+  EXPECT_EQ(usbscan_count, std::size_t{0});
 #endif
 }
