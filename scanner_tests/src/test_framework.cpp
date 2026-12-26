@@ -24,7 +24,7 @@ auto report_fatal(const char* const prefix, const char* const detail) noexcept -
   return 1;
 }
 
-void report_failure(const std::source_location location,
+void report_failure(const std::source_location& location,
                     const std::string_view expression,
                     const std::string& detail) {
   ++test_counters().failures;

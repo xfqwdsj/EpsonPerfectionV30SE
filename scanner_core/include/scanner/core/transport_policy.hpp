@@ -17,7 +17,7 @@ namespace scanner::core {
  * order against runtime availability.
  */
 inline constexpr std::array kDefaultTransportBackendPreference{
-#if defined(_WIN32)
+#ifdef _WIN32
   SCANNER_TRANSPORT_BACKEND_USBSCAN,
 #if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
   SCANNER_TRANSPORT_BACKEND_LIBUSB,

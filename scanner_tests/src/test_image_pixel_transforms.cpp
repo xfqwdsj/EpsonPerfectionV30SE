@@ -160,7 +160,7 @@ void test_image_pixel_transforms() {
     EXPECT_TRUE(minimum_radius_image->pixels == expected_pixels);
   }
 
-  cmsHPROFILE srgb_profile = cmsCreate_sRGBProfile();
+  auto* const srgb_profile = cmsCreate_sRGBProfile();
   EXPECT_TRUE(srgb_profile != nullptr);
   if (srgb_profile != nullptr) {
     cmsUInt32Number icc_size = 0;
@@ -226,7 +226,8 @@ void test_image_pixel_transforms() {
     pipeline_options.unsharp_amount = 0.5;
     pipeline_options.output_color_mode = ColorMode::binary;
     pipeline_options.ordered_dither = true;
-    auto pipeline_result = scanner::core::apply_image_pipeline(std::move(*pipeline_image), pipeline_options);
+    const auto pipeline_result =
+      scanner::core::apply_image_pipeline(std::move(*pipeline_image), pipeline_options);
     EXPECT_OK(pipeline_result);
     if (pipeline_result) {
       EXPECT_EQ(pipeline_result->format, PixelFormat::binary1);

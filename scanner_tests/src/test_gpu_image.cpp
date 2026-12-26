@@ -77,7 +77,7 @@ void expect_image_parity(const Image& expected,
                          const Image& actual,
                          const std::size_t tolerance,
                          const std::string_view label,
-                         const std::source_location location = std::source_location::current()) {
+                         const std::source_location& location = std::source_location::current()) {
   ++test_counters().checks;
   const auto [same_shape, max_difference, mismatched_samples, sample_count] =
     compare_images(expected, actual);
@@ -288,9 +288,9 @@ void test_gpu_image_pipeline() {
   floyd_binary.output_color_mode = ColorMode::binary;
 
   const auto verify_cpu_fallback = [&](const Image& input, const PipelineOptions& options) -> void {
-    auto cpu = apply_image_pipeline(input, options);
+    const auto cpu = apply_image_pipeline(input, options);
     EXPECT_OK(cpu);
-    auto automatic = apply_image_pipeline_with_backend(input, options, ProcessingBackend::automatic);
+    const auto automatic = apply_image_pipeline_with_backend(input, options, ProcessingBackend::automatic);
     EXPECT_OK(automatic);
     if (cpu && automatic) {
       EXPECT_EQ(automatic->backend_used, ProcessingBackend::cpu);
@@ -319,17 +319,17 @@ void test_gpu_image_pipeline() {
                                 const PipelineOptions& options,
                                 const std::size_t tolerance,
                                 const std::string_view label,
-                                const std::source_location location =
+                                const std::source_location& location =
                                   std::source_location::current()) -> void {
-    auto cpu = apply_image_pipeline(input, options);
+    const auto cpu = apply_image_pipeline(input, options);
     EXPECT_OK(cpu);
-    auto metal = apply_image_pipeline_with_backend(input, options, ProcessingBackend::metal);
+    const auto metal = apply_image_pipeline_with_backend(input, options, ProcessingBackend::metal);
     EXPECT_OK(metal);
     if (cpu && metal) {
       EXPECT_EQ(metal->backend_used, ProcessingBackend::metal);
       expect_image_parity(*cpu, metal->image, tolerance, label, location);
     }
-    auto automatic = apply_image_pipeline_with_backend(input, options, ProcessingBackend::automatic);
+    const auto automatic = apply_image_pipeline_with_backend(input, options, ProcessingBackend::automatic);
     EXPECT_OK(automatic);
     if (automatic) {
       EXPECT_EQ(automatic->backend_used, ProcessingBackend::metal);

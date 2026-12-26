@@ -423,7 +423,7 @@ struct V30SeDevice::Impl {
     return io.expect_ack();
   }
 
-  [[nodiscard]] auto query_status(NativeIo& io) -> Result<void> {
+  [[nodiscard]] auto query_status(const NativeIo& io) -> Result<void> {
     if (const auto write = io.write_exact(bytes_of({detail::kEscPrefix, detail::kEscStatus})); !write) {
       return std::unexpected(write.error());
     }
@@ -435,7 +435,7 @@ struct V30SeDevice::Impl {
     return {};
   }
 
-  [[nodiscard]] auto wait_until_ready(NativeIo& io) -> Result<void> {
+  [[nodiscard]] auto wait_until_ready(const NativeIo& io) -> Result<void> {
     // Official ESC/I command handling polls 1B 03 at 50 ms intervals until the busy bits clear;
     // the 1B40 branch and the status-preparation path share this condition. Polling status avoids
     // sending initialization or scan setup while the mechanism is still returning from the
@@ -461,7 +461,7 @@ struct V30SeDevice::Impl {
     }
   }
 
-  [[nodiscard]] auto upload_firmware_if_needed(NativeIo& io) -> Result<void> {
+  [[nodiscard]] auto upload_firmware_if_needed(const NativeIo& io) -> Result<void> {
     if (device_status.firmware_loaded) {
       return {};
     }
@@ -523,7 +523,7 @@ struct V30SeDevice::Impl {
     return {};
   }
 
-  [[nodiscard]] auto initialize_native(NativeIo& io) -> Result<void> {
+  [[nodiscard]] auto initialize_native(const NativeIo& io) -> Result<void> {
     if (auto result = command_ack(io, {detail::kNativePrefix, detail::kNativeSessionControl93}); !result) {
       return result;
     }
@@ -545,7 +545,7 @@ struct V30SeDevice::Impl {
     return query_status(io);
   }
 
-  [[nodiscard]] auto reset_and_refresh_info(NativeIo& io) -> Result<void> {
+  [[nodiscard]] auto reset_and_refresh_info(const NativeIo& io) -> Result<void> {
     if (auto result = io.write_exact(bytes_of({detail::kNativePrefix, detail::kNativeDeviceInfo})); !result) {
       return result;
     }
@@ -581,7 +581,7 @@ struct V30SeDevice::Impl {
     return {};
   }
 
-  [[nodiscard]] auto initialize_session(NativeIo& io) -> Result<void> {
+  [[nodiscard]] auto initialize_session(const NativeIo& io) -> Result<void> {
     if (auto result = wait_until_ready(io); !result) {
       return result;
     }
@@ -644,7 +644,7 @@ auto V30SeDevice::open() const -> Result<void> {
   }
   impl_->opened = true;
 
-  NativeIo io(*impl_->transport, impl_->options.io_timeout, impl_->cancel_requested);
+  const NativeIo io(*impl_->transport, impl_->options.io_timeout, impl_->cancel_requested);
   if (auto result = impl_->initialize_session(io); !result) {
     [[maybe_unused]] const auto close_result = impl_->transport->close();
     impl_->opened = false;
@@ -714,8 +714,9 @@ auto V30SeDevice::last_shading_map() const noexcept -> const std::optional<Shadi
 
 // A single USB transaction state machine preserves exact wire ordering.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-auto V30SeDevice::scan(const ScanOptions& options, ScanProgressCallback progress, CancelQuery cancelled) const
-  -> Result<Image> {
+auto V30SeDevice::scan(const ScanOptions& options,
+                       const ScanProgressCallback& progress,
+                       CancelQuery cancelled) const -> Result<Image> {
   if (!impl_ || !impl_->opened || !impl_->initialized) {
     return std::unexpected(make_error(SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_DEVICE_NOT_OPEN));
   }

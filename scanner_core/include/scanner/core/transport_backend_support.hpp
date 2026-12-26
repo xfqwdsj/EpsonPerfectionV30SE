@@ -25,13 +25,15 @@ inline constexpr std::array kSupportedTransportBackends{
 };
 
 /** @brief Stable numeric IDs corresponding to kSupportedTransportBackends. */
-inline constexpr auto kSupportedTransportBackendIds = []() constexpr {
+inline constexpr auto kSupportedTransportBackendIds =
+  [] constexpr->std::array<std::int64_t, kSupportedTransportBackends.size()> {
   std::array<std::int64_t, kSupportedTransportBackends.size()> ids{};
   for (std::size_t index = 0; index < kSupportedTransportBackends.size(); ++index) {
     ids.at(index) = static_cast<std::int64_t>(std::to_underlying(kSupportedTransportBackends.at(index)));
   }
   return ids;
-}();
+}
+();
 
 /**
  * @brief Maps a stable backend ID to its compact ordinal in the target support set.

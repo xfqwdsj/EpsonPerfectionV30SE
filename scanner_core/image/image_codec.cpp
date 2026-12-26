@@ -302,8 +302,8 @@ auto encode_png(const Image& image, std::ostream& output, const std::span<const 
 
 auto write_image(const std::filesystem::path& path,
                  const Image& image,
-                 OutputFormat format,
-                 std::span<const std::byte> icc_profile) -> Result<void> {
+                 const OutputFormat format,
+                 const std::span<const std::byte> icc_profile) -> Result<void> {
   if (auto valid = image.validate(); !valid) {
     return std::unexpected(valid.error());
   }

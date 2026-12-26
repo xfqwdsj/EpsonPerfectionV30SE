@@ -169,7 +169,7 @@ public:
    * @return Output image or error.
    */
   [[nodiscard]] auto scan(const ScanOptions& options,
-                          ScanProgressCallback progress = {},
+                          const ScanProgressCallback& progress = {},
                           CancelQuery cancelled = {}) const -> Result<Image>;
 
   /**

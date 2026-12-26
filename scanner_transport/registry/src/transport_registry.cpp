@@ -138,8 +138,7 @@ extern "C" auto scanner_transport_backend_try_install(const scanner_transport_ba
 
   return guarded_registry_c_api([&] -> scanner_result {
     if (compiled_in_registry(*decoded)) {
-      const int status = install_backend(*decoded);
-      if (status != 0) {
+      if (const int status = install_backend(*decoded); status != 0) {
         if (status == static_cast<int>(SCANNER_STATUS_OUT_OF_MEMORY)) {
           return scanner::core::make_c_error(SCANNER_STATUS_OUT_OF_MEMORY, SCANNER_DIAGNOSTIC_OUT_OF_MEMORY);
         }

@@ -13,7 +13,7 @@
  * importer, observe the same declarations as the linked library without relying on private
  * CMake definitions.
  */
-#if defined(_WIN32)
+#ifdef _WIN32
 #define SCANNER_TRANSPORT_SUPPORTS_MOCK 1
 #define SCANNER_TRANSPORT_SUPPORTS_LIBUSB 0
 #define SCANNER_TRANSPORT_SUPPORTS_USBSCAN 1

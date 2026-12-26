@@ -970,8 +970,7 @@ SCANNER_C_API auto scanner_handle_scan(scanner_handle* handle,
       return cancel_cb != nullptr && cancel_cb(cancel_user_data) != 0;
     };
 
-    auto image_result =
-      handle->device->scan(*options_result, std::move(progress_wrapper), std::move(cancel_wrapper));
+    auto image_result = handle->device->scan(*options_result, progress_wrapper, std::move(cancel_wrapper));
     if (!image_result) {
       return make_c_result(image_result.error());
     }
@@ -1079,7 +1078,7 @@ SCANNER_C_API auto scanner_image_process_with_backend(const scanner_image_view* 
       return make_c_result(parsed_backend.error());
     }
     auto used_backend = scanner::core::ProcessingBackend::cpu;
-    auto result = run_image_process(
+    const auto result = run_image_process(
       input, options, out_image, pixels, pixels_capacity, out_required_size, *parsed_backend, &used_backend);
     if (result.status == SCANNER_STATUS_OK && out_used_backend != nullptr && pixels != nullptr) {
       *out_used_backend = processing_backend_to_c(used_backend);

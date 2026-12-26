@@ -75,10 +75,10 @@ background_smoothstep(const float edge0, const float edge1, const float value) n
 struct BackgroundRefineContext {
   std::span<const BackgroundTileSample> source;
   std::span<BackgroundTileSample> destination;
-  std::uint32_t tile_columns;
-  std::uint32_t tile_rows;
-  float smoothing;
-  float inverse_sigma;
+  std::uint32_t tile_columns{};
+  std::uint32_t tile_rows{};
+  float smoothing{};
+  float inverse_sigma{};
 };
 
 inline void refine_background_tile(const BackgroundRefineContext& context, const std::size_t tile_index) {

@@ -620,7 +620,7 @@ void test_v30se_real_info_block_plan() {
   }
   EXPECT_EQ(tone_tables, std::size_t{3});
 
-  auto zero_plan = scanner::core::detail::build_scan_plan(defaults);
+  const auto zero_plan = scanner::core::detail::build_scan_plan(defaults);
   EXPECT_OK(zero_plan);
   if (zero_plan) {
     std::size_t zero_tables = 0;

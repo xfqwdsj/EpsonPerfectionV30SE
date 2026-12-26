@@ -35,7 +35,7 @@ extern "C" {
 #endif
 
 #ifdef _WIN32
-#if defined(SCANNER_CORE_SHARED)
+#ifdef SCANNER_CORE_SHARED
 #if defined(SCANNER_CORE_BUILD)
 #define SCANNER_C_API __declspec(dllexport)
 #else

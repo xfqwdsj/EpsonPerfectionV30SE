@@ -457,7 +457,7 @@ constexpr std::uint16_t kHexLetterValueOffset = 10U;
   if (required == 0) {
     return {};
   }
-  std::vector<wchar_t> buffer((static_cast<std::size_t>(required) / sizeof(wchar_t)) + 1U, L'\0');
+  std::vector buffer((static_cast<std::size_t>(required) / sizeof(wchar_t)) + 1U, L'\0');
   if (SetupDiGetDeviceRegistryPropertyW(set,
                                         &device_info,
                                         property,
@@ -489,7 +489,7 @@ constexpr std::uint16_t kHexLetterValueOffset = 10U;
   if (SetupDiGetDeviceInstanceIdW(set, &device_info, nullptr, 0, &required) == FALSE && required == 0) {
     return {};
   }
-  std::vector<wchar_t> buffer(static_cast<std::size_t>(required) + 1U, L'\0');
+  std::vector buffer(static_cast<std::size_t>(required) + 1U, L'\0');
   if (SetupDiGetDeviceInstanceIdW(set, &device_info, buffer.data(), required, &required) == FALSE) {
     return {};
   }
@@ -705,8 +705,7 @@ auto UsbScanTransport::enumerate(const std::uint16_t vendor_id, const std::uint1
     }
     const IoHandles handles{.handle = handle.get(), .event = event.get()};
     DEVICE_DESCRIPTOR descriptor{};
-    const IoResult descriptor_result = query_descriptor(handles, descriptor);
-    if (!descriptor_result.ok) {
+    if (const IoResult descriptor_result = query_descriptor(handles, descriptor); !descriptor_result.ok) {
       remember_error(core::make_platform_error(SCANNER_STATUS_IO,
                                                SCANNER_DIAGNOSTIC_USBSCAN_DESCRIPTOR_FAILED,
                                                static_cast<std::int64_t>(descriptor_result.error)));
@@ -716,8 +715,7 @@ auto UsbScanTransport::enumerate(const std::uint16_t vendor_id, const std::uint1
       continue;
     }
     USBSCAN_PIPE_CONFIGURATION pipe_configuration{};
-    const IoResult pipe_result = query_pipe_configuration(handles, pipe_configuration);
-    if (!pipe_result.ok) {
+    if (const IoResult pipe_result = query_pipe_configuration(handles, pipe_configuration); !pipe_result.ok) {
       remember_error(core::make_platform_error(SCANNER_STATUS_IO,
                                                SCANNER_DIAGNOSTIC_USBSCAN_PIPE_CONFIGURATION_FAILED,
                                                static_cast<std::int64_t>(pipe_result.error)));
@@ -778,12 +776,11 @@ auto UsbScanTransport::open(const core::TransportOpenOptions& options) -> core::
     }
   };
 
-  for (const auto& candidate : *paths) {
-    if (!candidate.identity || candidate.identity->vendor_id != options.vendor_id ||
-        candidate.identity->product_id != options.product_id) {
+  for (const auto& [path, bus_number, address, product, identity] : *paths) {
+    if (!identity || identity->vendor_id != options.vendor_id || identity->product_id != options.product_id) {
       continue;
     }
-    WinHandle handle = open_interface(candidate.path);
+    WinHandle handle = open_interface(path);
     if (!handle) {
       remember_error(core::make_platform_error(SCANNER_STATUS_IO,
                                                SCANNER_DIAGNOSTIC_USBSCAN_OPEN_FAILED,
@@ -792,8 +789,7 @@ auto UsbScanTransport::open(const core::TransportOpenOptions& options) -> core::
     }
     const IoHandles handles{.handle = handle.get(), .event = impl_->event.get()};
     DEVICE_DESCRIPTOR descriptor{};
-    const IoResult descriptor_result = query_descriptor(handles, descriptor);
-    if (!descriptor_result.ok) {
+    if (const IoResult descriptor_result = query_descriptor(handles, descriptor); !descriptor_result.ok) {
       remember_error(core::make_platform_error(SCANNER_STATUS_IO,
                                                SCANNER_DIAGNOSTIC_USBSCAN_DESCRIPTOR_FAILED,
                                                static_cast<std::int64_t>(descriptor_result.error)));
@@ -804,8 +800,7 @@ auto UsbScanTransport::open(const core::TransportOpenOptions& options) -> core::
     }
 
     USBSCAN_PIPE_CONFIGURATION pipe_configuration{};
-    const IoResult pipe_result = query_pipe_configuration(handles, pipe_configuration);
-    if (!pipe_result.ok) {
+    if (const IoResult pipe_result = query_pipe_configuration(handles, pipe_configuration); !pipe_result.ok) {
       remember_error(core::make_platform_error(SCANNER_STATUS_IO,
                                                SCANNER_DIAGNOSTIC_USBSCAN_PIPE_CONFIGURATION_FAILED,
                                                static_cast<std::int64_t>(pipe_result.error)));
@@ -821,13 +816,13 @@ auto UsbScanTransport::open(const core::TransportOpenOptions& options) -> core::
     core::UsbDeviceInfo info;
     info.vendor_id = descriptor.usVendorId;
     info.product_id = descriptor.usProductId;
-    info.bus_number = candidate.bus_number;
-    info.address = candidate.address;
+    info.bus_number = bus_number;
+    info.address = address;
     info.configuration_value = 0;
     info.interface_number = 0;
     info.bulk_in_endpoint = bulk_in;
     info.bulk_out_endpoint = bulk_out;
-    info.product = candidate.product;
+    info.product = product;
     if (!options.serial.empty() && info.serial != options.serial) {
       continue;
     }

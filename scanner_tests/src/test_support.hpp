@@ -26,7 +26,7 @@ struct TestCounters {
 
 [[nodiscard]] auto test_counters() noexcept -> TestCounters&;
 [[nodiscard]] auto report_fatal(const char* prefix, const char* detail) noexcept -> int;
-void report_failure(std::source_location location,
+void report_failure(const std::source_location& location,
                     std::string_view expression,
                     const std::string& detail = {});
 

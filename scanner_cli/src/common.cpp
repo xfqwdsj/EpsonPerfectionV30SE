@@ -1938,7 +1938,7 @@ auto run_info(const std::vector<std::string>& args, const PlatformServices& serv
     std::println(stderr, "error: transport backend returned null");
     return 1;
   }
-  V30SeDevice device(std::move(transport), options);
+  const V30SeDevice device(std::move(transport), options);
   if (const auto opened = device.open(); !opened) {
     return print_error(opened.error());
   }

@@ -27,7 +27,7 @@ using std::uint8_t;
 #endif
 
 #ifdef _WIN32
-#if defined(SCANNER_CORE_SHARED)
+#ifdef SCANNER_CORE_SHARED
 #if defined(SCANNER_CORE_BUILD)
 #define SCANNER_DIAGNOSTICS_API __declspec(dllexport)
 #else

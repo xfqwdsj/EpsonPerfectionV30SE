@@ -193,6 +193,7 @@ void test_transport_registry_contract() {
   // Registry diagnostics preserve the raw 32-bit enum storage as an unsigned value before promotion.
   constexpr std::uint32_t kRawUint32Max = 0xFFFFFFFFU;
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- Intentional raw ABI storage probe.
+  // ReSharper disable once CppVariableCanBeMadeConstexpr
   const auto raw_uint32_backend = static_cast<scanner_transport_backend>(kRawUint32Max);
   auto raw_uint32_result = scanner_transport_backend_get_info(raw_uint32_backend, &unsupported_info);
   EXPECT_EQ(raw_uint32_result.status, SCANNER_STATUS_INVALID_ARGUMENT);
