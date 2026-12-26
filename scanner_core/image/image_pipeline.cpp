@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <iterator>
 #include <lcms2.h>
@@ -39,7 +40,6 @@ struct GridPosition {
 using detail::kBackgroundNormalizationMinReference;
 using detail::kBackgroundNormalizationTarget;
 using detail::kBackgroundRefineFillConfidence;
-using detail::kBackgroundSupportRadius;
 using detail::kGrainReductionRange;
 
 [[nodiscard]] auto u8(const Byte b) noexcept -> std::uint8_t {
@@ -89,7 +89,8 @@ void write_u16(const std::span<Byte> bytes, const std::uint16_t value) noexcept 
   switch (format) {
   case PixelFormat::gray8:
   case PixelFormat::rgb8:
-    return static_cast<double>(u8(detail::precondition_at(row, index))) / detail::kU8MaxReal;
+    return detail::precondition_at(std::span<const double>(detail::kUnitU8Samples),
+                                   u8(detail::precondition_at(row, index)));
   case PixelFormat::gray16:
   case PixelFormat::rgb16:
     return static_cast<double>(read_u16(row.subspan(index * detail::kBytesPerU16, detail::kBytesPerU16))) /
@@ -117,6 +118,55 @@ void unit_to_sample(const std::span<Byte> row,
   }
   case PixelFormat::binary1:
     break;
+  }
+}
+
+using Lut8 = std::array<std::uint8_t, detail::kU8ValueCount>;
+using Lut16 = std::vector<std::uint16_t>;
+
+void map_uniform_lut8(Image& image, const Lut8& lut) {
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    const auto row = image.row(y);
+    for (std::size_t sample = 0; sample < row.size(); ++sample) {
+      detail::precondition_at(row, sample) = b8(lut.at(u8(detail::precondition_at(row, sample))));
+    }
+  }
+}
+
+void map_uniform_lut16(Image& image, const Lut16& lut) {
+  const std::size_t sample_count = static_cast<std::size_t>(image.width) * channels(image.format);
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    const auto row = image.row(y);
+    for (std::size_t sample = 0; sample < sample_count; ++sample) {
+      const auto bytes = row.subspan(sample * detail::kBytesPerU16, detail::kBytesPerU16);
+      write_u16(bytes, lut.at(read_u16(bytes)));
+    }
+  }
+}
+
+void map_channel_lut8(Image& image, const std::array<Lut8, 3>& lut, const std::uint32_t channel_count) {
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    const auto row = image.row(y);
+    for (std::uint32_t x = 0; x < image.width; ++x) {
+      const std::size_t base = static_cast<std::size_t>(x) * channel_count;
+      for (std::uint32_t c = 0; c < channel_count; ++c) {
+        auto& sample = detail::precondition_at(row, base + c);
+        sample = b8(lut.at(c).at(u8(sample)));
+      }
+    }
+  }
+}
+
+void map_channel_lut16(Image& image, const std::array<Lut16, 3>& lut, const std::uint32_t channel_count) {
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    const auto row = image.row(y);
+    for (std::uint32_t x = 0; x < image.width; ++x) {
+      const std::size_t base = static_cast<std::size_t>(x) * channel_count;
+      for (std::uint32_t c = 0; c < channel_count; ++c) {
+        const auto bytes = row.subspan((base + c) * detail::kBytesPerU16, detail::kBytesPerU16);
+        write_u16(bytes, lut.at(c).at(read_u16(bytes)));
+      }
+    }
   }
 }
 
@@ -156,12 +206,948 @@ void unit_to_sample(const std::span<Byte> row,
          detail::kOrderedDitherLevels;
 }
 
-[[nodiscard]] auto sample_channel_unit(const Image& image,
-                                       const PixelPosition position,
-                                       const std::uint32_t channel) noexcept -> double {
-  const auto row = image.row(position.y);
-  return sample_to_unit(
-    row, (static_cast<std::size_t>(position.x) * channels(image.format)) + channel, image.format);
+/**
+ * @brief Supplies the original three-row neighborhood while a filter overwrites rows in place.
+ * @details Two row buffers preserve the previous and current source rows; the next source row is
+ * still unmodified until the current output row is written. Memory is O(row bytes), independent
+ * of image height.
+ */
+class RowNeighborhood3 {
+public:
+  explicit RowNeighborhood3(Image& image)
+    : image_(&image), previous_(image.stride()), center_(image.stride()) {}
+
+  void begin(const std::uint32_t y) noexcept {
+    const auto source_row = std::as_const(*image_).row(y);
+    std::ranges::copy(source_row, center_.begin());
+    y_ = y;
+  }
+
+  [[nodiscard]] auto center() const noexcept -> std::span<const Byte> { return center_; }
+
+  struct Rows {
+    std::array<std::span<const Byte>, 3> spans{};
+    std::size_t count{};
+  };
+
+  [[nodiscard]] auto rows() const noexcept -> Rows {
+    Rows result{};
+    if (y_ == 0U) {
+      detail::precondition_at(std::span<std::span<const Byte>>(result.spans), 0) = center_;
+      if (image_->height > 1U) {
+        detail::precondition_at(std::span<std::span<const Byte>>(result.spans), 1) =
+          std::as_const(*image_).row(1U);
+      }
+      result.count = image_->height > 1U ? 2U : 1U;
+      return result;
+    }
+    detail::precondition_at(std::span<std::span<const Byte>>(result.spans), 0) = previous_;
+    detail::precondition_at(std::span<std::span<const Byte>>(result.spans), 1) = center_;
+    if (y_ + 1U < image_->height) {
+      detail::precondition_at(std::span<std::span<const Byte>>(result.spans), 2) =
+        std::as_const(*image_).row(y_ + 1U);
+      result.count = 3U;
+    } else {
+      result.count = 2U;
+    }
+    return result;
+  }
+
+  void advance() noexcept { std::swap(previous_, center_); }
+
+private:
+  Image* image_;
+  std::vector<Byte> previous_;
+  std::vector<Byte> center_;
+  std::uint32_t y_{};
+};
+
+[[nodiscard]] auto median_of_nine_raw(const std::uint32_t p0,
+                                      const std::uint32_t p1,
+                                      const std::uint32_t p2,
+                                      const std::uint32_t p3,
+                                      const std::uint32_t p4,
+                                      const std::uint32_t p5,
+                                      const std::uint32_t p6,
+                                      const std::uint32_t p7,
+                                      const std::uint32_t p8) noexcept -> std::uint32_t {
+  auto v0 = p0;
+  auto v1 = p1;
+  auto v2 = p2;
+  auto v3 = p3;
+  auto v4 = p4;
+  auto v5 = p5;
+  auto v6 = p6;
+  auto v7 = p7;
+  auto v8 = p8;
+  const auto compare_swap = [](std::uint32_t& lhs, std::uint32_t& rhs) noexcept -> void {
+    if (lhs > rhs) {
+      std::swap(lhs, rhs);
+    }
+  };
+  compare_swap(v1, v2);
+  compare_swap(v4, v5);
+  compare_swap(v7, v8);
+  compare_swap(v0, v1);
+  compare_swap(v3, v4);
+  compare_swap(v6, v7);
+  compare_swap(v1, v2);
+  compare_swap(v4, v5);
+  compare_swap(v7, v8);
+  compare_swap(v0, v3);
+  compare_swap(v5, v8);
+  compare_swap(v4, v7);
+  compare_swap(v3, v6);
+  compare_swap(v1, v4);
+  compare_swap(v2, v5);
+  compare_swap(v4, v7);
+  compare_swap(v4, v2);
+  compare_swap(v6, v4);
+  compare_swap(v4, v2);
+  return v4;
+}
+
+[[nodiscard]] auto
+median_of_raw_window(const std::array<std::uint32_t, detail::kNeighborhoodWindowSize>& window,
+                     const std::size_t count) noexcept -> std::uint32_t {
+  if (count == window.size()) {
+    const auto& [p0, p1, p2, p3, p4, p5, p6, p7, p8] = window;
+    return median_of_nine_raw(p0, p1, p2, p3, p4, p5, p6, p7, p8);
+  }
+  std::array<std::uint32_t, detail::kNeighborhoodWindowSize> sorted{};
+  std::copy_n(window.begin(), count, sorted.begin());
+  const auto view = std::span(sorted).first(count);
+  std::ranges::sort(view);
+  return detail::precondition_at(std::span<const std::uint32_t>(sorted), count / 2U);
+}
+
+template <PixelFormat Format> [[nodiscard]] constexpr auto median_channel_count() noexcept -> std::uint32_t {
+  return Format == PixelFormat::rgb8 || Format == PixelFormat::rgb16 ? 3U : 1U;
+}
+
+template <PixelFormat Format>
+[[nodiscard]] auto raw_sample_to_unit(const std::uint32_t raw) noexcept -> double {
+  if constexpr (Format == PixelFormat::gray8 || Format == PixelFormat::rgb8) {
+    return detail::precondition_at(std::span<const double>(detail::kUnitU8Samples), raw);
+  } else {
+    return static_cast<double>(raw) / detail::kU16MaxReal;
+  }
+}
+
+template <PixelFormat Format>
+[[nodiscard]] auto median_raw_sample(const std::span<const Byte> row, const std::size_t index) noexcept
+  -> std::uint32_t {
+  if constexpr (Format == PixelFormat::gray8 || Format == PixelFormat::rgb8) {
+    return u8(detail::precondition_at(row, index));
+  } else {
+    return read_u16(row.subspan(index * detail::kBytesPerU16, detail::kBytesPerU16));
+  }
+}
+
+enum class MedianFilterMode : std::uint8_t { descreen, dust_removal };
+
+struct MedianRawPair {
+  std::uint32_t center{};
+  std::uint32_t median{};
+};
+
+struct MedianBlend {
+  double strength{};
+  double threshold{};
+};
+
+struct PixelCoordinate {
+  std::uint32_t x{};
+  std::uint32_t channel{};
+};
+
+template <PixelFormat Format, MedianFilterMode Mode>
+void write_median_result(const std::span<Byte> output_row,
+                         const std::size_t index,
+                         const MedianRawPair raw,
+                         const MedianBlend blend) noexcept {
+  const double center = raw_sample_to_unit<Format>(raw.center);
+  const double median = raw_sample_to_unit<Format>(raw.median);
+  const bool apply_filter = Mode == MedianFilterMode::descreen || std::abs(center - median) > blend.threshold;
+  const double output = apply_filter ? center + (blend.strength * (median - center)) : center;
+  if constexpr (Format == PixelFormat::gray8 || Format == PixelFormat::rgb8) {
+    detail::precondition_at(output_row, index) = b8(clamp_u8(output * detail::kU8MaxReal));
+  } else {
+    write_u16(output_row.subspan(index * detail::kBytesPerU16, detail::kBytesPerU16),
+              clamp_u16(output * detail::kU16MaxReal));
+  }
+}
+
+template <PixelFormat Format, MedianFilterMode Mode>
+void apply_median_window_pixel(const Image& image,
+                               const std::span<const Byte> center_row,
+                               const std::span<Byte> output_row,
+                               const std::array<std::span<const Byte>, 3>& neighbor_spans,
+                               const std::size_t neighbor_count,
+                               const PixelCoordinate coordinate,
+                               const MedianBlend blend) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const auto source_x0 = coordinate.x == 0U ? 0U : coordinate.x - 1U;
+  const auto source_x1 = std::min(image.width - 1U, coordinate.x + 1U);
+  std::array<std::uint32_t, detail::kNeighborhoodWindowSize> window{};
+  std::size_t window_count = 0;
+  for (std::size_t row_index = 0; row_index < neighbor_count; ++row_index) {
+    const auto source_row = neighbor_spans.at(row_index);
+    for (auto xx = source_x0; xx <= source_x1; ++xx) {
+      window.at(window_count++) = median_raw_sample<Format>(
+        source_row, (static_cast<std::size_t>(xx) * channel_count) + coordinate.channel);
+    }
+  }
+  const std::size_t index = (static_cast<std::size_t>(coordinate.x) * channel_count) + coordinate.channel;
+  const auto center_raw = median_raw_sample<Format>(center_row, index);
+  const auto median_raw = median_of_raw_window(window, window_count);
+  write_median_result<Format, Mode>(
+    output_row, index, MedianRawPair{.center = center_raw, .median = median_raw}, blend);
+}
+
+template <PixelFormat Format, MedianFilterMode Mode>
+void apply_median_filter_typed(Image& image, const MedianBlend blend) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  RowNeighborhood3 neighborhood(image);
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    neighborhood.begin(y);
+    const auto output_row = image.row(y);
+    const auto center_row = neighborhood.center();
+    if (const auto [spans, count] = neighborhood.rows(); count == 3U && image.width >= 3U) {
+      const auto row_above = spans.at(0);
+      const auto row_middle = spans.at(1);
+      const auto row_below = spans.at(2);
+      for (std::uint32_t c = 0; c < channel_count; ++c) {
+        apply_median_window_pixel<Format, Mode>(
+          image, center_row, output_row, spans, count, PixelCoordinate{.x = 0U, .channel = c}, blend);
+        apply_median_window_pixel<Format, Mode>(image,
+                                                center_row,
+                                                output_row,
+                                                spans,
+                                                count,
+                                                PixelCoordinate{.x = image.width - 1U, .channel = c},
+                                                blend);
+      }
+      for (std::uint32_t x = 1; x + 1U < image.width; ++x) {
+        const std::size_t left = static_cast<std::size_t>(x - 1U) * channel_count;
+        const std::size_t middle = static_cast<std::size_t>(x) * channel_count;
+        const std::size_t right = static_cast<std::size_t>(x + 1U) * channel_count;
+        for (std::uint32_t c = 0; c < channel_count; ++c) {
+          const auto median_raw = median_of_nine_raw(median_raw_sample<Format>(row_above, left + c),
+                                                     median_raw_sample<Format>(row_above, middle + c),
+                                                     median_raw_sample<Format>(row_above, right + c),
+                                                     median_raw_sample<Format>(row_middle, left + c),
+                                                     median_raw_sample<Format>(row_middle, middle + c),
+                                                     median_raw_sample<Format>(row_middle, right + c),
+                                                     median_raw_sample<Format>(row_below, left + c),
+                                                     median_raw_sample<Format>(row_below, middle + c),
+                                                     median_raw_sample<Format>(row_below, right + c));
+          const std::size_t index = middle + c;
+          write_median_result<Format, Mode>(
+            output_row,
+            index,
+            MedianRawPair{.center = median_raw_sample<Format>(row_middle, index), .median = median_raw},
+            blend);
+        }
+      }
+    } else {
+      for (std::uint32_t x = 0; x < image.width; ++x) {
+        for (std::uint32_t c = 0; c < channel_count; ++c) {
+          apply_median_window_pixel<Format, Mode>(
+            image, center_row, output_row, spans, count, PixelCoordinate{.x = x, .channel = c}, blend);
+        }
+      }
+    }
+    neighborhood.advance();
+  }
+}
+
+template <MedianFilterMode Mode> void apply_median_filter(Image& image, const MedianBlend blend) {
+  switch (image.format) {
+  case PixelFormat::gray8:
+    apply_median_filter_typed<PixelFormat::gray8, Mode>(image, blend);
+    break;
+  case PixelFormat::rgb8:
+    apply_median_filter_typed<PixelFormat::rgb8, Mode>(image, blend);
+    break;
+  case PixelFormat::gray16:
+    apply_median_filter_typed<PixelFormat::gray16, Mode>(image, blend);
+    break;
+  case PixelFormat::rgb16:
+    apply_median_filter_typed<PixelFormat::rgb16, Mode>(image, blend);
+    break;
+  case PixelFormat::binary1:
+    break;
+  }
+}
+
+template <PixelFormat Format>
+[[nodiscard]] auto load_unit_sample(const std::span<const Byte> row, const std::size_t index) noexcept
+  -> double {
+  if constexpr (Format == PixelFormat::gray8 || Format == PixelFormat::rgb8) {
+    return raw_sample_to_unit<Format>(u8(detail::precondition_at(row, index)));
+  } else {
+    return raw_sample_to_unit<Format>(
+      read_u16(row.subspan(index * detail::kBytesPerU16, detail::kBytesPerU16)));
+  }
+}
+
+template <PixelFormat Format>
+void store_unit_sample(const std::span<Byte> row, const std::size_t index, const double value) noexcept {
+  if constexpr (Format == PixelFormat::gray8 || Format == PixelFormat::rgb8) {
+    detail::precondition_at(row, index) = b8(clamp_u8(value * detail::kU8MaxReal));
+  } else {
+    write_u16(row.subspan(index * detail::kBytesPerU16, detail::kBytesPerU16),
+              clamp_u16(value * detail::kU16MaxReal));
+  }
+}
+
+struct UnsharpParameters {
+  double amount{};
+  std::size_t half_extent{};
+};
+
+constexpr std::size_t kUnsharpKernelRadiusOne = 7U;
+constexpr std::size_t kUnsharpKernelRadiusOnePointTwo = 9U;
+
+template <PixelFormat Format, std::size_t FixedKernelSize>
+void unsharp_horizontal_blur(const Image& image,
+                             const std::uint32_t source_y,
+                             const std::span<const double> kernel,
+                             const UnsharpParameters parameters,
+                             const std::span<double> output) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const std::size_t width = image.width;
+  const std::size_t kernel_size = FixedKernelSize == 0U ? kernel.size() : FixedKernelSize;
+  const auto source_row = std::as_const(image).row(source_y);
+  for (std::size_t x = 0; x < width; ++x) {
+    for (std::size_t c = 0; c < channel_count; ++c) {
+      double sum = 0.0;
+      if (x >= parameters.half_extent && x + parameters.half_extent < width) {
+        const std::size_t source_base = ((x - parameters.half_extent) * channel_count) + c;
+        for (std::size_t k = 0; k < kernel_size; ++k) {
+          sum += detail::precondition_at(kernel, k) *
+                 load_unit_sample<Format>(source_row, source_base + (k * channel_count));
+        }
+      } else {
+        for (std::size_t k = 0; k < kernel_size; ++k) {
+          const auto source_x =
+            std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(x) + static_cast<std::ptrdiff_t>(k) -
+                                         static_cast<std::ptrdiff_t>(parameters.half_extent),
+                                       0,
+                                       static_cast<std::ptrdiff_t>(width) - 1);
+          sum +=
+            detail::precondition_at(kernel, k) *
+            load_unit_sample<Format>(source_row, (static_cast<std::size_t>(source_x) * channel_count) + c);
+        }
+      }
+      detail::precondition_at(output, (x * channel_count) + c) = sum;
+    }
+  }
+}
+
+template <PixelFormat Format, std::size_t FixedKernelSize>
+void apply_unsharp_mask_typed(Image& image,
+                              const UnsharpParameters parameters,
+                              const std::span<const double> kernel) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  constexpr std::size_t kMaxUnsharpKernelSize =
+    (static_cast<std::size_t>(detail::kUnsharpRadiusMax) * 6U) + 1U;
+  const std::size_t kernel_size = FixedKernelSize == 0U ? kernel.size() : FixedKernelSize;
+  const std::size_t width = image.width;
+  const std::size_t height = image.height;
+  const std::size_t row_samples = width * channel_count;
+  std::vector<double> blurred_rows(kernel_size * row_samples);
+  const auto blurred_view = std::span<const double>(blurred_rows);
+
+  for (std::size_t i = 0; i < kernel_size; ++i) {
+    const auto source_y = std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(i) -
+                                                       static_cast<std::ptrdiff_t>(parameters.half_extent),
+                                                     0,
+                                                     static_cast<std::ptrdiff_t>(height) - 1);
+    unsharp_horizontal_blur<Format, FixedKernelSize>(
+      image,
+      static_cast<std::uint32_t>(source_y),
+      kernel,
+      parameters,
+      std::span(blurred_rows).subspan(i * row_samples, row_samples));
+  }
+
+  std::array<std::span<const double>, kMaxUnsharpKernelSize> ordered_rows{};
+  std::size_t head = 0;
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    for (std::size_t k = 0; k < kernel_size; ++k) {
+      std::size_t slot = head + k;
+      if (slot >= kernel_size) {
+        slot -= kernel_size;
+      }
+      ordered_rows.at(k) = blurred_view.subspan(slot * row_samples, row_samples);
+    }
+    const auto row = image.row(y);
+    const auto source_row = std::as_const(image).row(y);
+    for (std::size_t sample = 0; sample < row_samples; ++sample) {
+      double blurred = 0.0;
+      for (std::size_t k = 0; k < kernel_size; ++k) {
+        blurred += detail::precondition_at(kernel, k) * detail::precondition_at(ordered_rows.at(k), sample);
+      }
+      const double center = load_unit_sample<Format>(source_row, sample);
+      store_unit_sample<Format>(
+        row, sample, std::clamp(center + (parameters.amount * (center - blurred)), 0.0, 1.0));
+    }
+    if (y + 1U < image.height) {
+      const std::size_t new_slot = head;
+      if (++head == kernel_size) {
+        head = 0;
+      }
+      const auto source_y = std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(y) + 1 +
+                                                         static_cast<std::ptrdiff_t>(parameters.half_extent),
+                                                       0,
+                                                       static_cast<std::ptrdiff_t>(height) - 1);
+      unsharp_horizontal_blur<Format, FixedKernelSize>(
+        image,
+        static_cast<std::uint32_t>(source_y),
+        kernel,
+        parameters,
+        std::span(blurred_rows).subspan(new_slot * row_samples, row_samples));
+    }
+  }
+}
+
+struct GrainAccumulator {
+  double weighted_sum{};
+  double weight_total{};
+};
+
+void accumulate_grain_neighbor(const double neighbor,
+                               const double center,
+                               GrainAccumulator& accumulator) noexcept {
+  const double difference = (neighbor - center) / kGrainReductionRange;
+  const double weight = 1.0 / (1.0 + (difference * difference));
+  accumulator.weighted_sum += weight * neighbor;
+  accumulator.weight_total += weight;
+}
+
+struct GrainNeighborhood {
+  std::span<const Byte> center;
+  std::array<std::span<const Byte>, 3> rows{};
+  std::size_t row_count{};
+};
+
+struct GrainTarget {
+  std::span<Byte> output_row;
+  std::uint32_t width{};
+};
+
+template <PixelFormat Format>
+void apply_grain_edge_pixel(const GrainTarget target,
+                            const GrainNeighborhood& neighborhood,
+                            const PixelCoordinate coordinate,
+                            const double strength) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const auto source_x0 = coordinate.x == 0U ? 0U : coordinate.x - 1U;
+  const auto source_x1 = std::min(target.width - 1U, coordinate.x + 1U);
+  const std::size_t center_index =
+    (static_cast<std::size_t>(coordinate.x) * channel_count) + coordinate.channel;
+  const double center = load_unit_sample<Format>(neighborhood.center, center_index);
+  GrainAccumulator accumulator{};
+  for (std::size_t row_index = 0; row_index < neighborhood.row_count; ++row_index) {
+    const auto source_row = neighborhood.rows.at(row_index);
+    for (auto xx = source_x0; xx <= source_x1; ++xx) {
+      accumulate_grain_neighbor(
+        load_unit_sample<Format>(source_row,
+                                 (static_cast<std::size_t>(xx) * channel_count) + coordinate.channel),
+        center,
+        accumulator);
+    }
+  }
+  const double filtered = accumulator.weighted_sum / accumulator.weight_total;
+  store_unit_sample<Format>(target.output_row, center_index, center + (strength * (filtered - center)));
+}
+
+template <PixelFormat Format>
+void apply_grain_interior_pixel(const GrainTarget target,
+                                const GrainNeighborhood& neighborhood,
+                                const PixelCoordinate coordinate,
+                                const double strength) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const std::size_t left = static_cast<std::size_t>(coordinate.x - 1U) * channel_count;
+  const std::size_t middle = static_cast<std::size_t>(coordinate.x) * channel_count;
+  const std::size_t right = static_cast<std::size_t>(coordinate.x + 1U) * channel_count;
+  const auto row_above = neighborhood.rows.at(0);
+  const auto row_middle = neighborhood.rows.at(1);
+  const auto row_below = neighborhood.rows.at(2);
+  const double center = load_unit_sample<Format>(neighborhood.center, middle + coordinate.channel);
+  GrainAccumulator accumulator{};
+  accumulate_grain_neighbor(
+    load_unit_sample<Format>(row_above, left + coordinate.channel), center, accumulator);
+  accumulate_grain_neighbor(
+    load_unit_sample<Format>(row_above, middle + coordinate.channel), center, accumulator);
+  accumulate_grain_neighbor(
+    load_unit_sample<Format>(row_above, right + coordinate.channel), center, accumulator);
+  accumulate_grain_neighbor(
+    load_unit_sample<Format>(row_middle, left + coordinate.channel), center, accumulator);
+  accumulate_grain_neighbor(
+    load_unit_sample<Format>(row_middle, middle + coordinate.channel), center, accumulator);
+  accumulate_grain_neighbor(
+    load_unit_sample<Format>(row_middle, right + coordinate.channel), center, accumulator);
+  accumulate_grain_neighbor(
+    load_unit_sample<Format>(row_below, left + coordinate.channel), center, accumulator);
+  accumulate_grain_neighbor(
+    load_unit_sample<Format>(row_below, middle + coordinate.channel), center, accumulator);
+  accumulate_grain_neighbor(
+    load_unit_sample<Format>(row_below, right + coordinate.channel), center, accumulator);
+  const double filtered = accumulator.weighted_sum / accumulator.weight_total;
+  store_unit_sample<Format>(
+    target.output_row, middle + coordinate.channel, center + (strength * (filtered - center)));
+}
+
+template <PixelFormat Format> void apply_grain_reduction_typed(Image& image, const double strength) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  RowNeighborhood3 row_buffer(image);
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    row_buffer.begin(y);
+    const GrainTarget target{.output_row = image.row(y), .width = image.width};
+    const auto center_row = row_buffer.center();
+    const auto [spans, count] = row_buffer.rows();
+    const GrainNeighborhood neighborhood{
+      .center = center_row,
+      .rows = spans,
+      .row_count = count,
+    };
+    if (neighborhood.row_count == 3U && image.width >= 3U) {
+      for (std::uint32_t c = 0; c < channel_count; ++c) {
+        apply_grain_edge_pixel<Format>(
+          target, neighborhood, PixelCoordinate{.x = 0U, .channel = c}, strength);
+        apply_grain_edge_pixel<Format>(
+          target, neighborhood, PixelCoordinate{.x = image.width - 1U, .channel = c}, strength);
+      }
+      for (std::uint32_t x = 1; x + 1U < image.width; ++x) {
+        for (std::uint32_t c = 0; c < channel_count; ++c) {
+          apply_grain_interior_pixel<Format>(
+            target, neighborhood, PixelCoordinate{.x = x, .channel = c}, strength);
+        }
+      }
+    } else {
+      for (std::uint32_t x = 0; x < image.width; ++x) {
+        for (std::uint32_t c = 0; c < channel_count; ++c) {
+          apply_grain_edge_pixel<Format>(
+            target, neighborhood, PixelCoordinate{.x = x, .channel = c}, strength);
+        }
+      }
+    }
+    row_buffer.advance();
+  }
+}
+
+template <PixelFormat Format>
+void apply_color_adjustments_typed(Image& image, const ColorAdjustments& adjustments) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const double brightness = adjustments.brightness * detail::kColorBrightnessScale;
+  const double contrast = 1.0 + adjustments.contrast;
+  if constexpr (channel_count == 1U) {
+    if (is_16(image.format)) {
+      Lut16 lut(detail::kU16ValueCount);
+      for (std::size_t i = 0; i < lut.size(); ++i) {
+        double value = (static_cast<double>(i) / detail::kU16MaxReal) + brightness;
+        value = ((value - detail::kHalf) * contrast) + detail::kHalf;
+        lut.at(i) = clamp_u16(std::clamp(value, 0.0, 1.0) * detail::kU16MaxReal);
+      }
+      map_uniform_lut16(image, lut);
+    } else {
+      Lut8 lut{};
+      for (std::size_t i = 0; i < lut.size(); ++i) {
+        double value = (static_cast<double>(i) / detail::kU8MaxReal) + brightness;
+        value = ((value - detail::kHalf) * contrast) + detail::kHalf;
+        lut.at(i) = clamp_u8(std::clamp(value, 0.0, 1.0) * detail::kU8MaxReal);
+      }
+      map_uniform_lut8(image, lut);
+    }
+    return;
+  }
+  const double saturation = 1.0 + adjustments.saturation;
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    const auto row = image.row(y);
+    for (std::uint32_t x = 0; x < image.width; ++x) {
+      const std::size_t base = static_cast<std::size_t>(x) * 3U;
+      const double red = load_unit_sample<Format>(row, base);
+      const double green = load_unit_sample<Format>(row, base + 1U);
+      const double blue = load_unit_sample<Format>(row, base + 2U);
+      const double luma = (detail::kRec709LumaRed * red) + (detail::kRec709LumaGreen * green) +
+                          (detail::kRec709LumaBlue * blue);
+      const std::array values{red, green, blue};
+      for (std::size_t c = 0; c < 3U; ++c) {
+        double value = values.at(c) + brightness;
+        value = ((value - detail::kHalf) * contrast) + detail::kHalf;
+        value = luma + ((value - luma) * saturation) +
+                (adjustments.color_balance.at(c) * detail::kColorBalanceScale);
+        store_unit_sample<Format>(row, base + c, std::clamp(value, 0.0, 1.0));
+      }
+    }
+  }
+}
+
+struct BackgroundTileGrid {
+  std::uint32_t tile_size{};
+  std::uint32_t columns{};
+  std::uint32_t rows{};
+};
+
+struct BackgroundTileCoordinate {
+  std::uint32_t x{};
+  std::uint32_t y{};
+};
+
+template <PixelFormat Format>
+void estimate_background_tile(const Image& image,
+                              detail::BackgroundTileSample& tile,
+                              const BackgroundTileGrid grid,
+                              const BackgroundTileCoordinate coordinate) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const std::uint32_t y0 = coordinate.y * grid.tile_size;
+  const std::uint32_t y1 = std::min(image.height, detail::saturating_add_u32(y0, grid.tile_size));
+  const std::uint32_t x0 = coordinate.x * grid.tile_size;
+  const std::uint32_t x1 = std::min(image.width, detail::saturating_add_u32(x0, grid.tile_size));
+  float max_luma = 0.0F;
+  for (std::uint32_t y = y0; y < y1; ++y) {
+    const auto row = std::as_const(image).row(y);
+    for (std::uint32_t x = x0; x < x1; ++x) {
+      const std::size_t base = static_cast<std::size_t>(x) * channel_count;
+      const auto red = static_cast<float>(load_unit_sample<Format>(row, base));
+      const auto green =
+        channel_count > 1U ? static_cast<float>(load_unit_sample<Format>(row, base + 1U)) : red;
+      const auto blue =
+        channel_count > 2U ? static_cast<float>(load_unit_sample<Format>(row, base + 2U)) : red;
+      const float luma = (detail::kRec709LumaRedF * red) + (detail::kRec709LumaGreenF * green) +
+                         (detail::kRec709LumaBlueF * blue);
+      max_luma = std::max(max_luma, luma);
+    }
+  }
+  if (!(max_luma > 0.0F)) {
+    return;
+  }
+  const float threshold = detail::kBackgroundTileSelectionFraction * max_luma;
+  float sum_red = 0.0F;
+  float sum_green = 0.0F;
+  float sum_blue = 0.0F;
+  std::size_t selected = 0;
+  for (std::uint32_t y = y0; y < y1; ++y) {
+    const auto row = std::as_const(image).row(y);
+    for (std::uint32_t x = x0; x < x1; ++x) {
+      const std::size_t base = static_cast<std::size_t>(x) * channel_count;
+      const auto red = static_cast<float>(load_unit_sample<Format>(row, base));
+      const auto green =
+        channel_count > 1U ? static_cast<float>(load_unit_sample<Format>(row, base + 1U)) : red;
+      const auto blue =
+        channel_count > 2U ? static_cast<float>(load_unit_sample<Format>(row, base + 2U)) : red;
+      if (const float luma = (detail::kRec709LumaRedF * red) + (detail::kRec709LumaGreenF * green) +
+                             (detail::kRec709LumaBlueF * blue);
+          luma >= threshold) {
+        sum_red += red;
+        sum_green += green;
+        sum_blue += blue;
+        ++selected;
+      }
+    }
+  }
+  if (selected == 0) {
+    return;
+  }
+  const float inverse = 1.0F / static_cast<float>(selected);
+  const float selected_fraction = static_cast<float>(selected) / static_cast<float>((x1 - x0) * (y1 - y0));
+  tile.red = sum_red * inverse;
+  tile.green = channel_count > 1U ? sum_green * inverse : tile.red;
+  tile.blue = channel_count > 2U ? sum_blue * inverse : tile.red;
+  tile.weight = std::min(1.0F, selected_fraction / detail::kBackgroundSelectedFractionReference);
+}
+
+template <PixelFormat Format>
+void estimate_background_tiles(const Image& image,
+                               const std::span<detail::BackgroundTileSample> tiles,
+                               const BackgroundTileGrid grid) {
+  for (std::uint32_t tile_y = 0; tile_y < grid.rows; ++tile_y) {
+    for (std::uint32_t tile_x = 0; tile_x < grid.columns; ++tile_x) {
+      auto& tile = detail::precondition_at(tiles, (static_cast<std::size_t>(tile_y) * grid.columns) + tile_x);
+      estimate_background_tile<Format>(image, tile, grid, BackgroundTileCoordinate{.x = tile_x, .y = tile_y});
+    }
+  }
+}
+
+constexpr auto kMatteSupportRadius = static_cast<std::uint32_t>(detail::kBackgroundSupportRadius);
+constexpr std::size_t kMatteSupportWindowSize = (static_cast<std::size_t>(kMatteSupportRadius) * 2U) + 1U;
+using BackgroundSeedRows = std::array<std::vector<std::uint8_t>, kMatteSupportWindowSize>;
+
+struct BackgroundMatteShape {
+  std::uint32_t width{};
+  std::uint32_t height{};
+};
+
+struct BackgroundSupportBuffers {
+  std::span<std::uint8_t> combined;
+  std::span<std::uint8_t> support;
+};
+
+template <PixelFormat Format>
+[[nodiscard]] auto
+sample_background_bilinear(const std::span<const detail::BackgroundTileSample> background_view,
+                           const BackgroundTileGrid grid,
+                           const GridPosition position) noexcept -> std::array<float, 3> {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const float clamped_x = detail::clamped_tile_coordinate(position.x, grid.columns);
+  const float clamped_y = detail::clamped_tile_coordinate(position.y, grid.rows);
+  const auto x0 = detail::clamped_tile_index(position.x, grid.columns);
+  const auto y0 = detail::clamped_tile_index(position.y, grid.rows);
+  const auto x1 = std::min(x0 + 1U, grid.columns - 1U);
+  const auto y1 = std::min(y0 + 1U, grid.rows - 1U);
+  const float fx = clamped_x - static_cast<float>(x0);
+  const float fy = clamped_y - static_cast<float>(y0);
+  const auto row0 = background_view.subspan(static_cast<std::size_t>(y0) * grid.columns, grid.columns);
+  const auto row1 = background_view.subspan(static_cast<std::size_t>(y1) * grid.columns, grid.columns);
+  const auto& sample00 = detail::precondition_at(row0, x0);
+  const auto& sample01 = detail::precondition_at(row0, x1);
+  const auto& sample10 = detail::precondition_at(row1, x0);
+  const auto& sample11 = detail::precondition_at(row1, x1);
+  const auto component = [](const detail::BackgroundTileSample& sample,
+                            const std::uint32_t channel) noexcept -> float {
+    if (channel == 0U) {
+      return sample.red;
+    }
+    if (channel == 1U) {
+      return sample.green;
+    }
+    return sample.blue;
+  };
+  std::array<float, 3> result{};
+  for (std::uint32_t c = 0; c < channel_count; ++c) {
+    const float top = (component(sample00, c) * (1.0F - fx)) + (component(sample01, c) * fx);
+    const float bottom = (component(sample10, c) * (1.0F - fx)) + (component(sample11, c) * fx);
+    detail::precondition_at(std::span<float>(result), c) = (top * (1.0F - fy)) + (bottom * fy);
+  }
+  return result;
+}
+
+template <PixelFormat Format>
+void normalized_background_pixel(const std::span<const detail::BackgroundTileSample> background_view,
+                                 const std::span<const Byte> row,
+                                 const std::uint32_t x,
+                                 const BackgroundTileGrid grid,
+                                 const GridPosition position,
+                                 std::array<float, 3>& normalized) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const auto background = sample_background_bilinear<Format>(background_view, grid, position);
+  const std::size_t base = static_cast<std::size_t>(x) * channel_count;
+  for (std::uint32_t c = 0; c < channel_count; ++c) {
+    const float background_value = std::max(background.at(c), 0.05F);
+    const float gain = std::clamp(kBackgroundNormalizationTarget / background_value, 1.0F, 4.0F);
+    normalized.at(c) =
+      std::clamp(static_cast<float>(load_unit_sample<Format>(row, base + c)) * gain, 0.0F, 1.0F);
+  }
+}
+
+template <PixelFormat Format>
+void fill_background_seed_row(const Image& image,
+                              const std::span<const detail::BackgroundTileSample> background_view,
+                              const std::uint32_t y,
+                              const BackgroundTileGrid grid,
+                              const float strong_seed_density,
+                              const std::span<std::uint8_t> seed_row,
+                              const std::span<float> normalized_row) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const auto row = std::as_const(image).row(y);
+  const float grid_y =
+    ((static_cast<float>(y) + 0.5F) * static_cast<float>(grid.rows) / static_cast<float>(image.height)) -
+    0.5F;
+  for (std::uint32_t x = 0; x < image.width; ++x) {
+    const float grid_x =
+      ((static_cast<float>(x) + 0.5F) * static_cast<float>(grid.columns) / static_cast<float>(image.width)) -
+      0.5F;
+    std::array<float, 3> normalized{};
+    normalized_background_pixel<Format>(
+      background_view, row, x, grid, GridPosition{.x = grid_x, .y = grid_y}, normalized);
+    float minimum = normalized.front();
+    for (const float value : std::span(normalized).first(channel_count)) {
+      minimum = std::min(minimum, value);
+    }
+    detail::precondition_at(seed_row, x) =
+      (1.0F - minimum > strong_seed_density) ? std::uint8_t{1} : std::uint8_t{0};
+    const std::size_t base = static_cast<std::size_t>(x) * channel_count;
+    for (std::uint32_t c = 0; c < channel_count; ++c) {
+      detail::precondition_at(normalized_row, base + c) = normalized.at(c);
+    }
+  }
+}
+
+void build_background_support_row(const std::uint32_t y,
+                                  const BackgroundMatteShape shape,
+                                  const BackgroundSeedRows& seed_rows,
+                                  const BackgroundSupportBuffers& buffers) {
+  std::ranges::fill(buffers.combined, std::uint8_t{0});
+  const std::uint32_t first_seed_y = y > kMatteSupportRadius ? y - kMatteSupportRadius : 0U;
+  const std::uint32_t last_seed_y =
+    std::min(shape.height - 1U, detail::saturating_add_u32(y, kMatteSupportRadius));
+  for (std::uint32_t seed_y = first_seed_y; seed_y <= last_seed_y; ++seed_y) {
+    const auto& seed_row = seed_rows.at(seed_y % kMatteSupportWindowSize);
+    for (std::size_t x = 0; x < shape.width; ++x) {
+      detail::precondition_at(buffers.combined, x) =
+        static_cast<std::uint8_t>(detail::precondition_at(buffers.combined, x) | seed_row.at(x));
+    }
+  }
+
+  std::size_t active_seeds = 0;
+  const std::size_t initial_window =
+    std::min(static_cast<std::size_t>(shape.width), static_cast<std::size_t>(kMatteSupportRadius) + 1U);
+  for (std::size_t x = 0; x < initial_window; ++x) {
+    active_seeds += detail::precondition_at(buffers.combined, x) != 0U ? 1U : 0U;
+  }
+  for (std::size_t x = 0; x < shape.width; ++x) {
+    detail::precondition_at(buffers.support, x) = active_seeds != 0U ? std::uint8_t{1} : std::uint8_t{0};
+    if (x >= kMatteSupportRadius) {
+      active_seeds -= detail::precondition_at(buffers.combined, x - kMatteSupportRadius) != 0U ? 1U : 0U;
+    }
+    if (const std::size_t next_x = x + kMatteSupportRadius + 1U; next_x < shape.width) {
+      active_seeds += detail::precondition_at(buffers.combined, next_x) != 0U ? 1U : 0U;
+    }
+  }
+}
+
+template <PixelFormat Format>
+void apply_background_matte_typed(Image& image,
+                                  const std::span<const detail::BackgroundTileSample> background_view,
+                                  const BackgroundTileGrid grid,
+                                  const BackgroundNormalizationOptions& options) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  const float strong_seed_density =
+    detail::background_strong_seed_density(static_cast<float>(options.ink_protection));
+  const float near_density_low =
+    detail::background_near_density_low(static_cast<float>(options.ink_protection));
+  const float near_density_high =
+    detail::background_near_density_high(static_cast<float>(options.ink_protection));
+  const float far_density_low =
+    detail::background_far_density_low(static_cast<float>(options.ink_protection));
+  const float far_density_high =
+    detail::background_far_density_high(static_cast<float>(options.ink_protection));
+
+  const BackgroundMatteShape shape{.width = image.width, .height = image.height};
+  const std::size_t width = shape.width;
+  BackgroundSeedRows seed_rows{};
+  for (auto& seed_row : seed_rows) {
+    seed_row.assign(width, std::uint8_t{0});
+  }
+  std::vector combined_seed_row(width, std::uint8_t{0});
+  std::vector support_row(width, std::uint8_t{0});
+  const std::size_t normalized_row_samples = width * channel_count;
+  std::vector<float> normalized_rows(kMatteSupportWindowSize * normalized_row_samples);
+
+  const auto normalized_row_for = [&](const std::uint32_t y) -> std::span<float> {
+    return std::span(normalized_rows)
+      .subspan((y % kMatteSupportWindowSize) * normalized_row_samples, normalized_row_samples);
+  };
+
+  const std::uint32_t initial_seed_rows = std::min(shape.height, kMatteSupportRadius + 1U);
+  for (std::uint32_t y = 0; y < initial_seed_rows; ++y) {
+    fill_background_seed_row<Format>(image,
+                                     background_view,
+                                     y,
+                                     grid,
+                                     strong_seed_density,
+                                     seed_rows.at(y % kMatteSupportWindowSize),
+                                     normalized_row_for(y));
+  }
+
+  const auto strength_float = static_cast<float>(options.strength);
+  for (std::uint32_t y = 0; y < shape.height; ++y) {
+    build_background_support_row(
+      y, shape, seed_rows, BackgroundSupportBuffers{.combined = combined_seed_row, .support = support_row});
+    const auto row = image.row(y);
+    const auto normalized_row =
+      std::span<const float>(normalized_rows)
+        .subspan((y % kMatteSupportWindowSize) * normalized_row_samples, normalized_row_samples);
+    for (std::uint32_t x = 0; x < shape.width; ++x) {
+      const std::size_t base = static_cast<std::size_t>(x) * channel_count;
+      float minimum = detail::precondition_at(normalized_row, base);
+      for (std::uint32_t c = 1; c < channel_count; ++c) {
+        minimum = std::min(minimum, detail::precondition_at(normalized_row, base + c));
+      }
+      const float density = 1.0F - minimum;
+      const bool supported = support_row.at(x) != std::uint8_t{0};
+      const float alpha = supported
+                            ? detail::background_smoothstep(near_density_low, near_density_high, density)
+                            : detail::background_smoothstep(far_density_low, far_density_high, density);
+      for (std::uint32_t c = 0; c < channel_count; ++c) {
+        const std::size_t index = base + c;
+        const auto original = static_cast<float>(load_unit_sample<Format>(row, index));
+        const float matte = 1.0F - (alpha * (1.0F - detail::precondition_at(normalized_row, index)));
+        const float blended = original + (strength_float * (matte - original));
+        store_unit_sample<Format>(row, index, std::clamp(blended, 0.0F, 1.0F));
+      }
+    }
+
+    if (const std::uint32_t new_seed_y = detail::saturating_add_u32(y, kMatteSupportRadius + 1U);
+        new_seed_y < shape.height) {
+      fill_background_seed_row<Format>(image,
+                                       background_view,
+                                       new_seed_y,
+                                       grid,
+                                       strong_seed_density,
+                                       seed_rows.at(new_seed_y % kMatteSupportWindowSize),
+                                       normalized_row_for(new_seed_y));
+    }
+  }
+}
+
+template <PixelFormat Format>
+void apply_shading_map_typed(Image& image,
+                             const std::span<const double> column_dark,
+                             const std::span<const double> column_gain,
+                             const double strength) {
+  constexpr std::uint32_t channel_count = median_channel_count<Format>();
+  constexpr bool sixteen = Format == PixelFormat::gray16 || Format == PixelFormat::rgb16;
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    const auto row = image.row(y);
+    for (std::uint32_t x = 0; x < image.width; ++x) {
+      const std::size_t base = static_cast<std::size_t>(x) * channel_count;
+      for (std::uint32_t c = 0; c < channel_count; ++c) {
+        const std::size_t index = base + c;
+        if constexpr (sixteen) {
+          const auto bytes = row.subspan(index * detail::kBytesPerU16, detail::kBytesPerU16);
+          const auto raw16 = static_cast<double>(read_u16(bytes));
+          const double corrected = (raw16 - detail::precondition_at(column_dark, index)) *
+                                   detail::precondition_at(column_gain, index);
+          const double blended = raw16 + (strength * (corrected - raw16));
+          write_u16(bytes, clamp_u16(blended));
+        } else {
+          const double raw16 =
+            static_cast<double>(u8(detail::precondition_at(row, index))) * detail::kU8ToU16Scale;
+          const double corrected = (raw16 - detail::precondition_at(column_dark, index)) *
+                                   detail::precondition_at(column_gain, index);
+          const double blended = raw16 + (strength * (corrected - raw16));
+          const auto quantized = clamp_u16(blended);
+          detail::precondition_at(row, index) =
+            b8(static_cast<std::uint8_t>(static_cast<std::uint32_t>(quantized) >> detail::kBitsPerByte));
+        }
+      }
+    }
+  }
+}
+
+template <PixelFormat Format> void apply_color_matrix_typed(Image& image, const ColorMatrix& matrix) {
+  for (std::uint32_t y = 0; y < image.height; ++y) {
+    const auto row = image.row(y);
+    for (std::uint32_t x = 0; x < image.width; ++x) {
+      const std::size_t base = static_cast<std::size_t>(x) * 3U;
+      const std::array values{
+        load_unit_sample<Format>(row, base),
+        load_unit_sample<Format>(row, base + 1U),
+        load_unit_sample<Format>(row, base + 2U),
+      };
+      for (std::size_t output_channel = 0; output_channel < 3U; ++output_channel) {
+        double output = 0.0;
+        for (std::size_t input_channel = 0; input_channel < 3U; ++input_channel) {
+          output += matrix.coefficients.at((output_channel * 3U) + input_channel) * values.at(input_channel);
+        }
+        store_unit_sample<Format>(row, base + output_channel, std::clamp(output, 0.0, 1.0));
+      }
+    }
+  }
 }
 
 void fill_white(Image& image) noexcept {
@@ -305,33 +1291,35 @@ auto apply_shading_map(Image& image, const ShadingMap& shading, const double str
   if (strength == 0.0) {
     return {};
   }
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const auto map_x = sample_column(x, image.width, shading.width);
-      const auto map_base = static_cast<std::size_t>(map_x) * channel_count;
-      auto dark_sample = std::next(shading.dark.begin(), static_cast<std::ptrdiff_t>(map_base));
-      auto gain_sample = std::next(shading.gain.begin(), static_cast<std::ptrdiff_t>(map_base));
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        const std::size_t index = (static_cast<std::size_t>(x) * channel_count) + c;
-        double raw16 = 0.0;
-        if (image.format == PixelFormat::gray16 || image.format == PixelFormat::rgb16) {
-          raw16 =
-            static_cast<double>(read_u16(row.subspan(index * detail::kBytesPerU16, detail::kBytesPerU16)));
-        } else {
-          raw16 = static_cast<double>(u8(detail::precondition_at(row, index))) * detail::kU8ToU16Scale;
-        }
-        const double corrected = (raw16 - *dark_sample++) * *gain_sample++;
-        const double blended = raw16 + (strength * (corrected - raw16));
-        const auto quantized = clamp_u16(blended);
-        if (image.format == PixelFormat::gray16 || image.format == PixelFormat::rgb16) {
-          write_u16(row.subspan(index * detail::kBytesPerU16, detail::kBytesPerU16), quantized);
-        } else {
-          detail::precondition_at(row, index) =
-            b8(static_cast<std::uint8_t>(static_cast<std::uint32_t>(quantized) >> detail::kBitsPerByte));
-        }
-      }
+
+  const std::size_t row_samples = static_cast<std::size_t>(image.width) * channel_count;
+  std::vector<double> column_dark(row_samples);
+  std::vector<double> column_gain(row_samples);
+  for (std::uint32_t x = 0; x < image.width; ++x) {
+    const auto map_x = sample_column(x, image.width, shading.width);
+    const auto map_base = static_cast<std::size_t>(map_x) * channel_count;
+    for (std::uint32_t c = 0; c < channel_count; ++c) {
+      const std::size_t index = (static_cast<std::size_t>(x) * channel_count) + c;
+      column_dark.at(index) = shading.dark.at(map_base + c);
+      column_gain.at(index) = shading.gain.at(map_base + c);
     }
+  }
+
+  switch (image.format) {
+  case PixelFormat::gray8:
+    apply_shading_map_typed<PixelFormat::gray8>(image, column_dark, column_gain, strength);
+    break;
+  case PixelFormat::rgb8:
+    apply_shading_map_typed<PixelFormat::rgb8>(image, column_dark, column_gain, strength);
+    break;
+  case PixelFormat::gray16:
+    apply_shading_map_typed<PixelFormat::gray16>(image, column_dark, column_gain, strength);
+    break;
+  case PixelFormat::rgb16:
+    apply_shading_map_typed<PixelFormat::rgb16>(image, column_dark, column_gain, strength);
+    break;
+  case PixelFormat::binary1:
+    break;
   }
   return {};
 }
@@ -391,7 +1379,6 @@ namespace {
 using detail::background_chroma;
 using detail::background_kernel_weight;
 using detail::background_luma;
-using detail::background_smoothstep;
 using detail::BackgroundTileSample;
 
 } // namespace
@@ -411,72 +1398,27 @@ auto apply_background_normalization(Image& image, const BackgroundNormalizationO
     return {};
   }
 
-  const auto channel_count = channels(image.format);
   const std::uint32_t tile_size = detail::background_tile_size(image.width, image.height, options.scale);
   const std::uint32_t tile_columns = detail::ceil_div_u32(image.width, tile_size);
   const std::uint32_t tile_rows = detail::ceil_div_u32(image.height, tile_size);
+  const BackgroundTileGrid tile_grid{.tile_size = tile_size, .columns = tile_columns, .rows = tile_rows};
   std::vector<BackgroundTileSample> tiles(static_cast<std::size_t>(tile_columns) * tile_rows);
 
-  const auto channel_value = [&](const PixelPosition position, const std::uint32_t channel) -> float {
-    const auto row = image.row(position.y);
-    return static_cast<float>(
-      sample_to_unit(row, (static_cast<std::size_t>(position.x) * channel_count) + channel, image.format));
-  };
-
-  for (std::uint32_t tile_y = 0; tile_y < tile_rows; ++tile_y) {
-    const std::uint32_t y0 = tile_y * tile_size;
-    const std::uint32_t y1 = std::min(image.height, detail::saturating_add_u32(y0, tile_size));
-    for (std::uint32_t tile_x = 0; tile_x < tile_columns; ++tile_x) {
-      const std::uint32_t x0 = tile_x * tile_size;
-      const std::uint32_t x1 = std::min(image.width, detail::saturating_add_u32(x0, tile_size));
-      float max_luma = 0.0F;
-      for (std::uint32_t y = y0; y < y1; ++y) {
-        for (std::uint32_t x = x0; x < x1; ++x) {
-          const PixelPosition position{.x = x, .y = y};
-          const float red = channel_value(position, 0);
-          const float green = channel_count > 1U ? channel_value(position, 1) : red;
-          const float blue = channel_count > 2U ? channel_value(position, 2) : red;
-          const float luma = (detail::kRec709LumaRedF * red) + (detail::kRec709LumaGreenF * green) +
-                             (detail::kRec709LumaBlueF * blue);
-          max_luma = std::max(max_luma, luma);
-        }
-      }
-      if (!(max_luma > 0.0F)) {
-        continue;
-      }
-      const float threshold = detail::kBackgroundTileSelectionFraction * max_luma;
-      float sum_red = 0.0F;
-      float sum_green = 0.0F;
-      float sum_blue = 0.0F;
-      std::size_t selected = 0;
-      for (std::uint32_t y = y0; y < y1; ++y) {
-        for (std::uint32_t x = x0; x < x1; ++x) {
-          const PixelPosition position{.x = x, .y = y};
-          const float red = channel_value(position, 0);
-          const float green = channel_count > 1U ? channel_value(position, 1) : red;
-          const float blue = channel_count > 2U ? channel_value(position, 2) : red;
-          if (const float luma = (detail::kRec709LumaRedF * red) + (detail::kRec709LumaGreenF * green) +
-                                 (detail::kRec709LumaBlueF * blue);
-              luma >= threshold) {
-            sum_red += red;
-            sum_green += green;
-            sum_blue += blue;
-            ++selected;
-          }
-        }
-      }
-      if (selected == 0) {
-        continue;
-      }
-      const float inverse = 1.0F / static_cast<float>(selected);
-      const float selected_fraction =
-        static_cast<float>(selected) / static_cast<float>((x1 - x0) * (y1 - y0));
-      auto& [red, green, blue, weight] = tiles.at((static_cast<std::size_t>(tile_y) * tile_columns) + tile_x);
-      red = sum_red * inverse;
-      green = channel_count > 1U ? sum_green * inverse : red;
-      blue = channel_count > 2U ? sum_blue * inverse : red;
-      weight = std::min(1.0F, selected_fraction / detail::kBackgroundSelectedFractionReference);
-    }
+  switch (image.format) {
+  case PixelFormat::gray8:
+    estimate_background_tiles<PixelFormat::gray8>(image, tiles, tile_grid);
+    break;
+  case PixelFormat::rgb8:
+    estimate_background_tiles<PixelFormat::rgb8>(image, tiles, tile_grid);
+    break;
+  case PixelFormat::gray16:
+    estimate_background_tiles<PixelFormat::gray16>(image, tiles, tile_grid);
+    break;
+  case PixelFormat::rgb16:
+    estimate_background_tiles<PixelFormat::rgb16>(image, tiles, tile_grid);
+    break;
+  case PixelFormat::binary1:
+    return {};
   }
 
   float total_weight = 0.0F;
@@ -574,121 +1516,21 @@ auto apply_background_normalization(Image& image, const BackgroundNormalizationO
                                   static_cast<float>(options.smoothing));
 
   const std::span<const BackgroundTileSample> background_view(refined_background);
-  const auto bilinear_channel = [&](const GridPosition position,
-                                    const std::uint32_t channel) noexcept -> float {
-    const float clamped_x = detail::clamped_tile_coordinate(position.x, tile_columns);
-    const float clamped_y = detail::clamped_tile_coordinate(position.y, tile_rows);
-    const auto x0 = detail::clamped_tile_index(position.x, tile_columns);
-    const auto y0 = detail::clamped_tile_index(position.y, tile_rows);
-    const auto x1 = std::min(x0 + 1U, tile_columns - 1U);
-    const auto y1 = std::min(y0 + 1U, tile_rows - 1U);
-    const float fx = clamped_x - static_cast<float>(x0);
-    const float fy = clamped_y - static_cast<float>(y0);
-    const auto component = [channel](const BackgroundTileSample& sample) noexcept -> float {
-      if (channel == 0U) {
-        return sample.red;
-      }
-      if (channel == 1U) {
-        return sample.green;
-      }
-      return sample.blue;
-    };
-    const auto row0 = background_view.subspan(static_cast<std::size_t>(y0) * tile_columns, tile_columns);
-    const auto row1 = background_view.subspan(static_cast<std::size_t>(y1) * tile_columns, tile_columns);
-    const float top = (component(detail::precondition_at(row0, x0)) * (1.0F - fx)) +
-                      (component(detail::precondition_at(row0, x1)) * fx);
-    const float bottom = (component(detail::precondition_at(row1, x0)) * (1.0F - fx)) +
-                         (component(detail::precondition_at(row1, x1)) * fx);
-    return (top * (1.0F - fy)) + (bottom * fy);
-  };
-
-  const auto normalized_pixel = [&](const std::span<const Byte> row,
-                                    const std::uint32_t x,
-                                    const GridPosition position,
-                                    std::array<float, 3>& normalized) -> void {
-    const std::size_t base = static_cast<std::size_t>(x) * channel_count;
-    for (std::uint32_t c = 0; c < channel_count; ++c) {
-      const float background_value = std::max(bilinear_channel(position, c), 0.05F);
-      const float gain = std::clamp(kBackgroundNormalizationTarget / background_value, 1.0F, 4.0F);
-      normalized.at(c) =
-        std::clamp(static_cast<float>(sample_to_unit(row, base + c, image.format)) * gain, 0.0F, 1.0F);
-    }
-  };
-
-  const float strong_seed_density =
-    detail::background_strong_seed_density(static_cast<float>(options.ink_protection));
-  const float near_density_low =
-    detail::background_near_density_low(static_cast<float>(options.ink_protection));
-  const float near_density_high =
-    detail::background_near_density_high(static_cast<float>(options.ink_protection));
-  const float far_density_low =
-    detail::background_far_density_low(static_cast<float>(options.ink_protection));
-  const float far_density_high =
-    detail::background_far_density_high(static_cast<float>(options.ink_protection));
-
-  std::vector<std::uint8_t> strong_support(static_cast<std::size_t>(image.width) * image.height, 0U);
-  const std::span support_view(strong_support);
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    const auto row = image.row(y);
-    const float grid_y =
-      ((static_cast<float>(y) + 0.5F) * static_cast<float>(tile_rows) / static_cast<float>(image.height)) -
-      0.5F;
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const float grid_x = ((static_cast<float>(x) + 0.5F) * static_cast<float>(tile_columns) /
-                            static_cast<float>(image.width)) -
-                           0.5F;
-      std::array<float, 3> normalized{};
-      normalized_pixel(row, x, GridPosition{.x = grid_x, .y = grid_y}, normalized);
-      float minimum = normalized.front();
-      for (const float value : std::span(normalized).first(channel_count)) {
-        minimum = std::min(minimum, value);
-      }
-      if (1.0F - minimum <= strong_seed_density) {
-        continue;
-      }
-      constexpr std::uint32_t radius = kBackgroundSupportRadius;
-      const std::uint32_t x0 = x > radius ? x - radius : 0U;
-      const std::uint32_t y0 = y > radius ? y - radius : 0U;
-      const std::uint32_t x1 = std::min(image.width, detail::saturating_add_u32(x, radius + 1U));
-      const std::uint32_t y1 = std::min(image.height, detail::saturating_add_u32(y, radius + 1U));
-      for (std::uint32_t support_y = y0; support_y < y1; ++support_y) {
-        const auto begin =
-          strong_support.begin() +
-          static_cast<std::ptrdiff_t>((static_cast<std::size_t>(support_y) * image.width) + x0);
-        std::fill_n(begin, static_cast<std::ptrdiff_t>(x1 - x0), std::uint8_t{1});
-      }
-    }
-  }
-
-  const auto strength_float = static_cast<float>(options.strength);
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    const auto support_row = support_view.subspan(static_cast<std::size_t>(y) * image.width, image.width);
-    const float grid_y =
-      ((static_cast<float>(y) + 0.5F) * static_cast<float>(tile_rows) / static_cast<float>(image.height)) -
-      0.5F;
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const float grid_x = ((static_cast<float>(x) + 0.5F) * static_cast<float>(tile_columns) /
-                            static_cast<float>(image.width)) -
-                           0.5F;
-      std::array<float, 3> normalized{};
-      normalized_pixel(row, x, GridPosition{.x = grid_x, .y = grid_y}, normalized);
-      float minimum = normalized.front();
-      for (const float value : std::span(normalized).first(channel_count)) {
-        minimum = std::min(minimum, value);
-      }
-      const float density = 1.0F - minimum;
-      const bool supported = detail::precondition_at(support_row, x) != std::uint8_t{0};
-      const float alpha = supported ? background_smoothstep(near_density_low, near_density_high, density)
-                                    : background_smoothstep(far_density_low, far_density_high, density);
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        const std::size_t index = (static_cast<std::size_t>(x) * channel_count) + c;
-        const auto original = static_cast<float>(sample_to_unit(row, index, image.format));
-        const float matte = 1.0F - (alpha * (1.0F - normalized.at(c)));
-        const float blended = original + (strength_float * (matte - original));
-        unit_to_sample(row, index, image.format, std::clamp(blended, 0.0F, 1.0F));
-      }
-    }
+  switch (image.format) {
+  case PixelFormat::gray8:
+    apply_background_matte_typed<PixelFormat::gray8>(image, background_view, tile_grid, options);
+    break;
+  case PixelFormat::rgb8:
+    apply_background_matte_typed<PixelFormat::rgb8>(image, background_view, tile_grid, options);
+    break;
+  case PixelFormat::gray16:
+    apply_background_matte_typed<PixelFormat::gray16>(image, background_view, tile_grid, options);
+    break;
+  case PixelFormat::rgb16:
+    apply_background_matte_typed<PixelFormat::rgb16>(image, background_view, tile_grid, options);
+    break;
+  case PixelFormat::binary1:
+    break;
   }
   return {};
 }
@@ -740,39 +1582,54 @@ auto apply_crop(Image& image, const NormalizedCrop& crop) -> Result<void> {
   if (cropped_dims->width == image.width && cropped_dims->height == image.height && x0 == 0 && y0 == 0) {
     return {};
   }
-  auto output = make_image(cropped_dims->width, cropped_dims->height, image.format);
-  if (!output) {
-    return std::unexpected(output.error());
-  }
-  const auto row_bytes = image.stride();
-  for (std::uint32_t y = 0; y < cropped_dims->height; ++y) {
-    const auto source_row = image.row(static_cast<std::uint32_t>(y0) + y);
-    auto const destination_row = output->row(y);
-    const auto source_offset = static_cast<std::size_t>(x0) * bytes_per_pixel(image.format);
-    const auto copy_count =
-      image.format == PixelFormat::binary1
-        ? std::min<std::size_t>(destination_row.size(), row_bytes - static_cast<std::size_t>(x0 / 8U))
-        : destination_row.size();
-    if (image.format == PixelFormat::binary1) {
-      const auto bit_offset = static_cast<std::uint32_t>(x0) & 7U;
+
+  const auto old_stride = image.stride();
+  const auto new_stride =
+    image.format == PixelFormat::binary1
+      ? (static_cast<std::size_t>(cropped_dims->width) + detail::kPackedBitIndexMask) / detail::kBitsPerByte
+      : static_cast<std::size_t>(cropped_dims->width) * bytes_per_pixel(image.format);
+  if (image.format == PixelFormat::binary1) {
+    const auto source_x0 = static_cast<std::uint32_t>(x0);
+    std::vector<Byte> source_row(old_stride);
+    const auto pixels_view = std::span(image.pixels);
+    for (std::uint32_t y = 0; y < cropped_dims->height; ++y) {
+      const std::size_t source_row_offset = (static_cast<std::size_t>(y0) + y) * old_stride;
+      std::memcpy(source_row.data(), pixels_view.subspan(source_row_offset, old_stride).data(), old_stride);
+      const std::size_t destination_row_offset = static_cast<std::size_t>(y) * new_stride;
+      std::fill_n(pixels_view.subspan(destination_row_offset, new_stride).begin(),
+                  static_cast<std::ptrdiff_t>(new_stride),
+                  Byte{0});
+      const auto source_span = std::span<const Byte>(source_row);
+      const auto destination_row = pixels_view.subspan(destination_row_offset, new_stride);
       for (std::uint32_t bit = 0; bit < cropped_dims->width; ++bit) {
-        const auto source_x = static_cast<std::uint32_t>(x0) + bit;
-        const bool set = (u8(detail::precondition_at(source_row, source_x / 8U)) &
-                          static_cast<std::uint8_t>(detail::kPackedBitHighMask >> (source_x & 7U))) != 0;
+        const std::uint32_t source_x = source_x0 + bit;
+        const auto source_byte =
+          u8(detail::precondition_at(source_span, static_cast<std::size_t>(source_x / detail::kBitsPerByte)));
+        const bool set =
+          (source_byte & static_cast<std::uint8_t>(detail::kPackedBitHighMask >>
+                                                   (source_x & detail::kPackedBitIndexMask))) != 0;
         if (set) {
-          auto& destination = detail::precondition_at(destination_row, bit / detail::kBitsPerByte);
+          auto& destination =
+            detail::precondition_at(destination_row, static_cast<std::size_t>(bit / detail::kBitsPerByte));
           destination = static_cast<Byte>(
             u8(destination) |
             static_cast<std::uint8_t>(detail::kPackedBitHighMask >> (bit & detail::kPackedBitIndexMask)));
         }
       }
-      (void)bit_offset;
-    } else {
-      std::copy_n(
-        source_row.begin() + static_cast<std::ptrdiff_t>(source_offset), copy_count, destination_row.begin());
+    }
+  } else {
+    const auto source_offset = static_cast<std::size_t>(x0) * bytes_per_pixel(image.format);
+    for (std::uint32_t y = 0; y < cropped_dims->height; ++y) {
+      const std::size_t source_position = ((static_cast<std::size_t>(y0) + y) * old_stride) + source_offset;
+      const std::size_t destination_position = static_cast<std::size_t>(y) * new_stride;
+      const auto destination_bytes = std::span(image.pixels).subspan(destination_position, new_stride);
+      const auto source_bytes = std::span<const Byte>(image.pixels).subspan(source_position, new_stride);
+      std::memmove(destination_bytes.data(), source_bytes.data(), new_stride);
     }
   }
-  image = std::move(*output);
+  image.pixels.resize(new_stride * cropped_dims->height);
+  image.width = cropped_dims->width;
+  image.height = cropped_dims->height;
   return {};
 }
 
@@ -824,12 +1681,16 @@ auto apply_resize(Image& image,
     const auto y1 = std::min(y0 + 1U, image.height - 1U);
     const double fx = clamped_x - static_cast<double>(x0);
     const double fy = clamped_y - static_cast<double>(y0);
+    const auto row_y0 = std::as_const(image).row(y0);
+    const auto row_y1 = std::as_const(image).row(y1);
+    const std::size_t x0_index = static_cast<std::size_t>(x0) * channel_count;
+    const std::size_t x1_index = static_cast<std::size_t>(x1) * channel_count;
     std::array<double, 3> values{};
     for (std::uint32_t c = 0; c < channel_count; ++c) {
-      const double top = (sample_channel_unit(image, PixelPosition{.x = x0, .y = y0}, c) * (1.0 - fx)) +
-                         (sample_channel_unit(image, PixelPosition{.x = x1, .y = y0}, c) * fx);
-      const double bottom = (sample_channel_unit(image, PixelPosition{.x = x0, .y = y1}, c) * (1.0 - fx)) +
-                            (sample_channel_unit(image, PixelPosition{.x = x1, .y = y1}, c) * fx);
+      const double top = (sample_to_unit(row_y0, x0_index + c, image.format) * (1.0 - fx)) +
+                         (sample_to_unit(row_y0, x1_index + c, image.format) * fx);
+      const double bottom = (sample_to_unit(row_y1, x0_index + c, image.format) * (1.0 - fx)) +
+                            (sample_to_unit(row_y1, x1_index + c, image.format) * fx);
       values.at(c) = (top * (1.0 - fy)) + (bottom * fy);
     }
     return values;
@@ -920,22 +1781,10 @@ auto apply_color_matrix(Image& image, const ColorMatrix& matrix) -> Result<void>
                                             channels(image.format),
                                             0));
   }
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const std::size_t base = static_cast<std::size_t>(x) * 3;
-      const double r = sample_to_unit(row, base + 0, image.format);
-      const double g = sample_to_unit(row, base + 1, image.format);
-      const double b = sample_to_unit(row, base + 2, image.format);
-      const std::array in{r, g, b};
-      for (std::size_t row_index = 0; row_index < 3; ++row_index) {
-        double out = 0.0;
-        for (std::size_t column = 0; column < in.size(); ++column) {
-          out += matrix.coefficients.at((row_index * 3U) + column) * in.at(column);
-        }
-        unit_to_sample(row, base + row_index, image.format, std::clamp(out, 0.0, 1.0));
-      }
-    }
+  if (image.format == PixelFormat::rgb16) {
+    apply_color_matrix_typed<PixelFormat::rgb16>(image, matrix);
+  } else {
+    apply_color_matrix_typed<PixelFormat::rgb8>(image, matrix);
   }
   return {};
 }
@@ -948,33 +1797,35 @@ auto apply_gamma(Image& image, const double gamma) -> Result<void> {
     return std::unexpected(
       make_range_error(SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_GAMMA_INVALID, gamma));
   }
-  if (image.format == PixelFormat::binary1) {
+  if (image.format == PixelFormat::binary1 || gamma == 1.0) {
     return {};
   }
 
   const double exponent = 1.0 / gamma;
-  std::array<std::uint16_t, detail::kU16ValueCount> lut{};
-  const bool lut_needed = is_16(image.format);
-  if (lut_needed) {
+  if (is_16(image.format)) {
+    std::array<std::uint16_t, detail::kU16ValueCount> lut{};
     for (std::size_t i = 0; i < lut.size(); ++i) {
       lut.at(i) =
         clamp_u16(std::pow(static_cast<double>(i) / detail::kU16MaxReal, exponent) * detail::kU16MaxReal);
     }
-  }
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      for (std::uint32_t c = 0; c < channels(image.format); ++c) {
-        const std::size_t index = (static_cast<std::size_t>(x) * channels(image.format)) + c;
-        if (lut_needed) {
-          const auto bytes = row.subspan(index * detail::kBytesPerU16, detail::kBytesPerU16);
-          const auto raw = read_u16(bytes);
-          write_u16(bytes, lut.at(raw));
-        } else {
-          auto& sample = detail::precondition_at(row, index);
-          sample = b8(clamp_u8(std::pow(static_cast<double>(u8(sample)) / detail::kU8MaxReal, exponent) *
-                               detail::kU8MaxReal));
-        }
+    for (std::uint32_t y = 0; y < image.height; ++y) {
+      const auto row = image.row(y);
+      const std::size_t sample_count = static_cast<std::size_t>(image.width) * channels(image.format);
+      for (std::size_t sample = 0; sample < sample_count; ++sample) {
+        const auto bytes = row.subspan(sample * detail::kBytesPerU16, detail::kBytesPerU16);
+        write_u16(bytes, lut.at(read_u16(bytes)));
+      }
+    }
+  } else {
+    std::array<std::uint8_t, detail::kU8ValueCount> lut{};
+    for (std::size_t i = 0; i < lut.size(); ++i) {
+      lut.at(i) =
+        clamp_u8(std::pow(static_cast<double>(i) / detail::kU8MaxReal, exponent) * detail::kU8MaxReal);
+    }
+    for (std::uint32_t y = 0; y < image.height; ++y) {
+      const auto row = image.row(y);
+      for (std::size_t sample = 0; sample < row.size(); ++sample) {
+        detail::precondition_at(row, sample) = b8(lut.at(u8(detail::precondition_at(row, sample))));
       }
     }
   }
@@ -1016,71 +1867,31 @@ auto apply_unsharp_mask(Image& image, const double amount, const double radius) 
     weight /= kernel_sum;
   }
 
-  Image original = image;
-  const auto channel_count = channels(image.format);
-  const std::size_t row_samples = static_cast<std::size_t>(image.width) * channel_count;
-  const auto horizontal_blur = [&](const std::uint32_t source_y) -> std::vector<double> {
-    std::vector blurred_row(row_samples, 0.0);
-    const auto source_row = original.row(source_y);
-    auto blurred_output = blurred_row.begin();
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        double sum = 0.0;
-        for (std::size_t k = 0; k < kernel_size; ++k) {
-          const auto source_x =
-            std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(x) + static_cast<std::ptrdiff_t>(k) -
-                                         static_cast<std::ptrdiff_t>(half_extent),
-                                       0,
-                                       static_cast<std::ptrdiff_t>(image.width) - 1);
-          sum += kernel.at(k) * sample_to_unit(source_row,
-                                               (static_cast<std::size_t>(source_x) * channel_count) + c,
-                                               image.format);
-        }
-        *blurred_output++ = sum;
-      }
+  const UnsharpParameters parameters{.amount = amount, .half_extent = half_extent};
+  const auto run = [&]<PixelFormat Format> -> void {
+    if (kernel_size == kUnsharpKernelRadiusOne) {
+      apply_unsharp_mask_typed<Format, kUnsharpKernelRadiusOne>(image, parameters, kernel);
+    } else if (kernel_size == kUnsharpKernelRadiusOnePointTwo) {
+      apply_unsharp_mask_typed<Format, kUnsharpKernelRadiusOnePointTwo>(image, parameters, kernel);
+    } else {
+      apply_unsharp_mask_typed<Format, 0U>(image, parameters, kernel);
     }
-    return blurred_row;
   };
-
-  std::vector<std::vector<double>> blurred_rows(kernel_size);
-  for (std::size_t i = 0; i < kernel_size; ++i) {
-    const auto source_y =
-      std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(i) - static_cast<std::ptrdiff_t>(half_extent),
-                                 0,
-                                 static_cast<std::ptrdiff_t>(image.height) - 1);
-    blurred_rows.at(i) = horizontal_blur(static_cast<std::uint32_t>(source_y));
-  }
-
-  std::size_t head = 0;
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    const auto original_row = original.row(y);
-    for (std::size_t sample = 0; sample < row_samples; ++sample) {
-      double blurred = 0.0;
-      std::size_t ring_index = head;
-      auto kernel_weight = kernel.begin();
-      for (std::size_t k = 0; k < kernel_size; ++k) {
-        const auto row_it = std::next(blurred_rows.begin(), static_cast<std::ptrdiff_t>(ring_index));
-        blurred += *kernel_weight++ * *std::next(row_it->begin(), static_cast<std::ptrdiff_t>(sample));
-        if (++ring_index == kernel_size) {
-          ring_index = 0;
-        }
-      }
-      const double center = sample_to_unit(original_row, sample, image.format);
-      unit_to_sample(row, sample, image.format, std::clamp(center + (amount * (center - blurred)), 0.0, 1.0));
-    }
-    if (y + 1U < image.height) {
-      // Replace the slot at the old head, then advance the ring.
-      const std::size_t new_slot = head;
-      if (++head == kernel_size) {
-        head = 0;
-      }
-      const auto source_y = std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(y) + 1 +
-                                                         static_cast<std::ptrdiff_t>(half_extent),
-                                                       0,
-                                                       static_cast<std::ptrdiff_t>(image.height) - 1);
-      blurred_rows.at(new_slot) = horizontal_blur(static_cast<std::uint32_t>(source_y));
-    }
+  switch (image.format) {
+  case PixelFormat::gray8:
+    run.operator()<PixelFormat::gray8>();
+    break;
+  case PixelFormat::rgb8:
+    run.operator()<PixelFormat::rgb8>();
+    break;
+  case PixelFormat::gray16:
+    run.operator()<PixelFormat::gray16>();
+    break;
+  case PixelFormat::rgb16:
+    run.operator()<PixelFormat::rgb16>();
+    break;
+  case PixelFormat::binary1:
+    break;
   }
   return {};
 }
@@ -1134,27 +1945,37 @@ auto apply_icc_profile(Image& image, const std::span<const std::byte> profile, c
     return std::unexpected(make_error(SCANNER_STATUS_IMAGE, SCANNER_DIAGNOSTIC_LCMS_TRANSFORM_FAILED));
   }
 
+  constexpr std::size_t kChunkPixels = 16'384U;
+  const std::span pixel_bytes(image.pixels);
   if (sixteen) {
-    const std::span pixel_bytes(image.pixels);
-    std::vector<std::uint16_t> input(pixel_count * 3);
-    for (std::size_t i = 0; i < input.size(); ++i) {
-      input.at(i) = read_u16(pixel_bytes.subspan(i * detail::kBytesPerU16, detail::kBytesPerU16));
-    }
-    std::vector<std::uint16_t> output(input.size());
-    cmsDoTransform(transform, input.data(), output.data(), static_cast<cmsUInt32Number>(pixel_count));
-    for (std::size_t i = 0; i < output.size(); ++i) {
-      write_u16(pixel_bytes.subspan(i * detail::kBytesPerU16, detail::kBytesPerU16), output.at(i));
+    std::vector<std::uint16_t> input(kChunkPixels * 3U);
+    std::vector<std::uint16_t> output(kChunkPixels * 3U);
+    for (std::size_t offset = 0; offset < pixel_count; offset += kChunkPixels) {
+      const auto chunk_pixels = std::min(kChunkPixels, pixel_count - offset);
+      const auto sample_count = chunk_pixels * 3U;
+      for (std::size_t i = 0; i < sample_count; ++i) {
+        input.at(i) =
+          read_u16(pixel_bytes.subspan(((offset * 3U) + i) * detail::kBytesPerU16, detail::kBytesPerU16));
+      }
+      cmsDoTransform(transform, input.data(), output.data(), static_cast<cmsUInt32Number>(chunk_pixels));
+      for (std::size_t i = 0; i < sample_count; ++i) {
+        write_u16(pixel_bytes.subspan(((offset * 3U) + i) * detail::kBytesPerU16, detail::kBytesPerU16),
+                  output.at(i));
+      }
     }
   } else {
-    const std::span pixel_bytes(image.pixels);
-    std::vector<std::uint8_t> input(pixel_count * 3);
-    for (std::size_t i = 0; i < input.size(); ++i) {
-      input.at(i) = u8(detail::precondition_at(pixel_bytes, i));
-    }
-    std::vector<std::uint8_t> output(input.size());
-    cmsDoTransform(transform, input.data(), output.data(), static_cast<cmsUInt32Number>(pixel_count));
-    for (std::size_t i = 0; i < output.size(); ++i) {
-      detail::precondition_at(pixel_bytes, i) = b8(output.at(i));
+    std::vector<std::uint8_t> input(kChunkPixels * 3U);
+    std::vector<std::uint8_t> output(kChunkPixels * 3U);
+    for (std::size_t offset = 0; offset < pixel_count; offset += kChunkPixels) {
+      const auto chunk_pixels = std::min(kChunkPixels, pixel_count - offset);
+      const auto sample_count = chunk_pixels * 3U;
+      for (std::size_t i = 0; i < sample_count; ++i) {
+        input.at(i) = u8(detail::precondition_at(pixel_bytes, (offset * 3U) + i));
+      }
+      cmsDoTransform(transform, input.data(), output.data(), static_cast<cmsUInt32Number>(chunk_pixels));
+      for (std::size_t i = 0; i < sample_count; ++i) {
+        detail::precondition_at(pixel_bytes, (offset * 3U) + i) = b8(output.at(i));
+      }
     }
   }
 
@@ -1187,24 +2008,46 @@ auto apply_tone_levels(Image& image, const std::array<ChannelTone, 3>& tones) ->
   if (is_identity(tones.front()) && is_identity(std::get<1>(tones)) && is_identity(tones.back())) {
     return {};
   }
+
   const auto channel_count = channels(image.format);
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        const auto& [shadow_input, highlight_input, shadow_output, highlight_output, gamma] =
-          tone_for_channel(tones, is_rgb(image.format), c);
-        const std::size_t index = (static_cast<std::size_t>(x) * channel_count) + c;
-        const double value = sample_to_unit(row, index, image.format);
+  const bool rgb = is_rgb(image.format);
+  if (is_16(image.format)) {
+    std::array<Lut16, 3> lut{};
+    for (std::uint32_t c = 0; c < channel_count; ++c) {
+      const auto& [shadow_input, highlight_input, shadow_output, highlight_output, gamma] =
+        tone_for_channel(tones, rgb, c);
+      auto& channel_lut = lut.at(c);
+      channel_lut.resize(detail::kU16ValueCount);
+      for (std::size_t i = 0; i < channel_lut.size(); ++i) {
+        const double value = static_cast<double>(i) / detail::kU16MaxReal;
         double normalized = (value - shadow_input) / (highlight_input - shadow_input);
         normalized = std::clamp(normalized, 0.0, 1.0);
         if (gamma != 1.0) {
           normalized = std::pow(normalized, 1.0 / gamma);
         }
         const double output = shadow_output + (normalized * (highlight_output - shadow_output));
-        unit_to_sample(row, index, image.format, std::clamp(output, 0.0, 1.0));
+        channel_lut.at(i) = clamp_u16(std::clamp(output, 0.0, 1.0) * detail::kU16MaxReal);
       }
     }
+    map_channel_lut16(image, lut, channel_count);
+  } else {
+    std::array<Lut8, 3> lut{};
+    for (std::uint32_t c = 0; c < channel_count; ++c) {
+      const auto& [shadow_input, highlight_input, shadow_output, highlight_output, gamma] =
+        tone_for_channel(tones, rgb, c);
+      auto& channel_lut = lut.at(c);
+      for (std::size_t i = 0; i < channel_lut.size(); ++i) {
+        const double value = static_cast<double>(i) / detail::kU8MaxReal;
+        double normalized = (value - shadow_input) / (highlight_input - shadow_input);
+        normalized = std::clamp(normalized, 0.0, 1.0);
+        if (gamma != 1.0) {
+          normalized = std::pow(normalized, 1.0 / gamma);
+        }
+        const double output = shadow_output + (normalized * (highlight_output - shadow_output));
+        channel_lut.at(i) = clamp_u8(std::clamp(output, 0.0, 1.0) * detail::kU8MaxReal);
+      }
+    }
+    map_channel_lut8(image, lut, channel_count);
   }
   return {};
 }
@@ -1228,33 +2071,21 @@ auto apply_color_adjustments(Image& image, const ColorAdjustments& adjustments) 
       adjustments.color_balance == std::array{0.0, 0.0, 0.0}) {
     return {};
   }
-  const bool rgb = is_rgb(image.format);
-  const auto channel_count = channels(image.format);
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const std::size_t base = static_cast<std::size_t>(x) * channel_count;
-      std::array<double, 3> values{};
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        values.at(c) = sample_to_unit(row, base + c, image.format);
-      }
-      if (rgb) {
-        const double luma = (detail::kRec709LumaRed * std::get<0>(values)) +
-                            (detail::kRec709LumaGreen * std::get<1>(values)) +
-                            (detail::kRec709LumaBlue * std::get<2>(values));
-        for (std::uint32_t c = 0; c < 3; ++c) {
-          double value = values.at(c) + (adjustments.brightness * detail::kColorBrightnessScale);
-          value = ((value - detail::kHalf) * (1.0 + adjustments.contrast)) + detail::kHalf;
-          value = luma + ((value - luma) * (1.0 + adjustments.saturation)) +
-                  (adjustments.color_balance.at(c) * detail::kColorBalanceScale);
-          unit_to_sample(row, base + c, image.format, std::clamp(value, 0.0, 1.0));
-        }
-      } else {
-        double value = values.front() + (adjustments.brightness * detail::kColorBrightnessScale);
-        value = ((value - detail::kHalf) * (1.0 + adjustments.contrast)) + detail::kHalf;
-        unit_to_sample(row, base, image.format, std::clamp(value, 0.0, 1.0));
-      }
-    }
+  switch (image.format) {
+  case PixelFormat::gray8:
+    apply_color_adjustments_typed<PixelFormat::gray8>(image, adjustments);
+    break;
+  case PixelFormat::rgb8:
+    apply_color_adjustments_typed<PixelFormat::rgb8>(image, adjustments);
+    break;
+  case PixelFormat::gray16:
+    apply_color_adjustments_typed<PixelFormat::gray16>(image, adjustments);
+    break;
+  case PixelFormat::rgb16:
+    apply_color_adjustments_typed<PixelFormat::rgb16>(image, adjustments);
+    break;
+  case PixelFormat::binary1:
+    break;
   }
   return {};
 }
@@ -1274,34 +2105,7 @@ auto apply_descreen(Image& image, const double strength) -> Result<void> {
   if (strength == 0.0 || image.format == PixelFormat::binary1) {
     return {};
   }
-  const Image original = image;
-  const auto channel_count = channels(image.format);
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    const auto source_y0 = y == 0 ? 0U : y - 1U;
-    const auto source_y1 = std::min(image.height - 1U, y + 1U);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const auto source_x0 = x == 0 ? 0U : x - 1U;
-      const auto source_x1 = std::min(image.width - 1U, x + 1U);
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        std::array<double, detail::kNeighborhoodWindowSize> window{};
-        std::size_t window_count = 0;
-        for (auto yy = source_y0; yy <= source_y1; ++yy) {
-          const auto source_row = original.row(yy);
-          for (auto xx = source_x0; xx <= source_x1; ++xx) {
-            window.at(window_count++) =
-              sample_to_unit(source_row, (static_cast<std::size_t>(xx) * channel_count) + c, image.format);
-          }
-        }
-        const auto window_view = std::span(window).first(window_count);
-        std::ranges::sort(window_view);
-        const double median = window.at(window_count / 2U);
-        const std::size_t index = (static_cast<std::size_t>(x) * channel_count) + c;
-        const double center = sample_to_unit(original.row(y), index, image.format);
-        unit_to_sample(row, index, image.format, center + (strength * (median - center)));
-      }
-    }
-  }
+  apply_median_filter<MedianFilterMode::descreen>(image, MedianBlend{.strength = strength});
   return {};
 }
 
@@ -1317,38 +2121,24 @@ auto apply_grain_reduction(Image& image, const double strength) -> Result<void> 
                                             1.0,
                                             true));
   }
-  if (strength == 0.0 || image.format == PixelFormat::binary1) {
+  if (strength == 0.0) {
     return {};
   }
-  const Image original = image;
-  const auto channel_count = channels(image.format);
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    const auto source_y0 = y == 0 ? 0U : y - 1U;
-    const auto source_y1 = std::min(image.height - 1U, y + 1U);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const auto source_x0 = x == 0 ? 0U : x - 1U;
-      const auto source_x1 = std::min(image.width - 1U, x + 1U);
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        const std::size_t index = (static_cast<std::size_t>(x) * channel_count) + c;
-        const double center = sample_to_unit(original.row(y), index, image.format);
-        double weighted_sum = 0.0;
-        double weight_total = 0.0;
-        for (auto yy = source_y0; yy <= source_y1; ++yy) {
-          const auto source_row = original.row(yy);
-          for (auto xx = source_x0; xx <= source_x1; ++xx) {
-            const double neighbor =
-              sample_to_unit(source_row, (static_cast<std::size_t>(xx) * channel_count) + c, image.format);
-            const double difference = (neighbor - center) / kGrainReductionRange;
-            const double weight = 1.0 / (1.0 + (difference * difference));
-            weighted_sum += weight * neighbor;
-            weight_total += weight;
-          }
-        }
-        const double filtered = weighted_sum / weight_total;
-        unit_to_sample(row, index, image.format, center + (strength * (filtered - center)));
-      }
-    }
+  switch (image.format) {
+  case PixelFormat::gray8:
+    apply_grain_reduction_typed<PixelFormat::gray8>(image, strength);
+    break;
+  case PixelFormat::rgb8:
+    apply_grain_reduction_typed<PixelFormat::rgb8>(image, strength);
+    break;
+  case PixelFormat::gray16:
+    apply_grain_reduction_typed<PixelFormat::gray16>(image, strength);
+    break;
+  case PixelFormat::rgb16:
+    apply_grain_reduction_typed<PixelFormat::rgb16>(image, strength);
+    break;
+  case PixelFormat::binary1:
+    break;
   }
   return {};
 }
@@ -1368,37 +2158,9 @@ auto apply_dust_removal(Image& image, const double strength) -> Result<void> {
   if (strength == 0.0 || image.format == PixelFormat::binary1) {
     return {};
   }
-  const Image original = image;
-  const auto channel_count = channels(image.format);
   const double threshold = 0.18 - (0.12 * strength);
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    const auto source_y0 = y == 0 ? 0U : y - 1U;
-    const auto source_y1 = std::min(image.height - 1U, y + 1U);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const auto source_x0 = x == 0 ? 0U : x - 1U;
-      const auto source_x1 = std::min(image.width - 1U, x + 1U);
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        std::array<double, detail::kNeighborhoodWindowSize> window{};
-        std::size_t window_count = 0;
-        for (auto yy = source_y0; yy <= source_y1; ++yy) {
-          const auto source_row = original.row(yy);
-          for (auto xx = source_x0; xx <= source_x1; ++xx) {
-            window.at(window_count++) =
-              sample_to_unit(source_row, (static_cast<std::size_t>(xx) * channel_count) + c, image.format);
-          }
-        }
-        const auto window_view = std::span(window).first(window_count);
-        std::ranges::sort(window_view);
-        const double median = window.at(window_count / 2U);
-        const std::size_t index = (static_cast<std::size_t>(x) * channel_count) + c;
-        const double center = sample_to_unit(original.row(y), index, image.format);
-        const double output =
-          std::abs(center - median) > threshold ? center + (strength * (median - center)) : center;
-        unit_to_sample(row, index, image.format, output);
-      }
-    }
-  }
+  apply_median_filter<MedianFilterMode::dust_removal>(
+    image, MedianBlend{.strength = strength, .threshold = threshold});
   return {};
 }
 
@@ -1417,7 +2179,6 @@ auto apply_backlight_correction(Image& image, const double strength) -> Result<v
   if (strength == 0.0 || image.format == PixelFormat::binary1) {
     return {};
   }
-  const auto channel_count = channels(image.format);
   const std::size_t total_pixels = static_cast<std::size_t>(image.width) * image.height;
   const std::size_t step = std::max<std::size_t>(1, total_pixels / 65536U);
   double sum = 0.0;
@@ -1445,16 +2206,22 @@ auto apply_backlight_correction(Image& image, const double strength) -> Result<v
   }
   const double exponent = std::clamp(
     std::log(detail::kBacklightCorrectionMeanLimit) / std::log(mean), detail::kBacklightExponentMin, 1.0);
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        const std::size_t index = (static_cast<std::size_t>(x) * channel_count) + c;
-        const double value = sample_to_unit(row, index, image.format);
-        const double corrected = std::pow(std::max(value, 1.0e-6), exponent);
-        unit_to_sample(row, index, image.format, value + (strength * (corrected - value)));
-      }
+  if (is_16(image.format)) {
+    Lut16 lut(detail::kU16ValueCount);
+    for (std::size_t i = 0; i < lut.size(); ++i) {
+      const double value = static_cast<double>(i) / detail::kU16MaxReal;
+      const double corrected = std::pow(std::max(value, 1.0e-6), exponent);
+      lut.at(i) = clamp_u16((value + (strength * (corrected - value))) * detail::kU16MaxReal);
     }
+    map_uniform_lut16(image, lut);
+  } else {
+    Lut8 lut{};
+    for (std::size_t i = 0; i < lut.size(); ++i) {
+      const double value = static_cast<double>(i) / detail::kU8MaxReal;
+      const double corrected = std::pow(std::max(value, 1.0e-6), exponent);
+      lut.at(i) = clamp_u8((value + (strength * (corrected - value))) * detail::kU8MaxReal);
+    }
+    map_uniform_lut8(image, lut);
   }
   return {};
 }
@@ -1474,7 +2241,6 @@ auto apply_auto_exposure(Image& image, const double strength) -> Result<void> {
   if (strength == 0.0 || image.format == PixelFormat::binary1) {
     return {};
   }
-  const auto channel_count = channels(image.format);
   const std::size_t total_pixels = static_cast<std::size_t>(image.width) * image.height;
   const std::size_t step = std::max<std::size_t>(1, total_pixels / 65536U);
   std::vector<double> samples;
@@ -1502,16 +2268,22 @@ auto apply_auto_exposure(Image& image, const double strength) -> Result<void> {
     return {};
   }
   const double scale = 1.0 / (high - low);
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const std::size_t base = static_cast<std::size_t>(x) * channel_count;
-      for (std::uint32_t c = 0; c < channel_count; ++c) {
-        const double original = sample_to_unit(row, base + c, image.format);
-        const double stretched = std::clamp((original - low) * scale, 0.0, 1.0);
-        unit_to_sample(row, base + c, image.format, original + (strength * (stretched - original)));
-      }
+  if (is_16(image.format)) {
+    Lut16 lut(detail::kU16ValueCount);
+    for (std::size_t i = 0; i < lut.size(); ++i) {
+      const double original = static_cast<double>(i) / detail::kU16MaxReal;
+      const double stretched = std::clamp((original - low) * scale, 0.0, 1.0);
+      lut.at(i) = clamp_u16((original + (strength * (stretched - original))) * detail::kU16MaxReal);
     }
+    map_uniform_lut16(image, lut);
+  } else {
+    Lut8 lut{};
+    for (std::size_t i = 0; i < lut.size(); ++i) {
+      const double original = static_cast<double>(i) / detail::kU8MaxReal;
+      const double stretched = std::clamp((original - low) * scale, 0.0, 1.0);
+      lut.at(i) = clamp_u8((original + (strength * (stretched - original))) * detail::kU8MaxReal);
+    }
+    map_uniform_lut8(image, lut);
   }
   return {};
 }
@@ -1567,18 +2339,29 @@ auto apply_color_restoration(Image& image, const double strength) -> Result<void
         ? std::clamp(target / mean, detail::kColorRestorationGainMin, detail::kColorRestorationGainMax)
         : 1.0;
   }
-  for (std::uint32_t y = 0; y < image.height; ++y) {
-    auto const row = image.row(y);
-    for (std::uint32_t x = 0; x < image.width; ++x) {
-      const std::size_t base = static_cast<std::size_t>(x) * 3U;
-      for (std::size_t c = 0; c < 3; ++c) {
-        const double value = sample_to_unit(row, base + c, image.format);
-        unit_to_sample(row,
-                       base + c,
-                       image.format,
-                       std::clamp(value * (1.0 + (strength * (gains.at(c) - 1.0))), 0.0, 1.0));
+  if (image.format == PixelFormat::rgb16) {
+    std::array<Lut16, 3> lut{};
+    for (std::size_t c = 0; c < 3; ++c) {
+      const double gain = 1.0 + (strength * (gains.at(c) - 1.0));
+      auto& channel_lut = lut.at(c);
+      channel_lut.resize(detail::kU16ValueCount);
+      for (std::size_t i = 0; i < channel_lut.size(); ++i) {
+        const double value = static_cast<double>(i) / detail::kU16MaxReal;
+        channel_lut.at(i) = clamp_u16(std::clamp(value * gain, 0.0, 1.0) * detail::kU16MaxReal);
       }
     }
+    map_channel_lut16(image, lut, 3U);
+  } else {
+    std::array<Lut8, 3> lut{};
+    for (std::size_t c = 0; c < 3; ++c) {
+      const double gain = 1.0 + (strength * (gains.at(c) - 1.0));
+      auto& channel_lut = lut.at(c);
+      for (std::size_t i = 0; i < channel_lut.size(); ++i) {
+        const double value = static_cast<double>(i) / detail::kU8MaxReal;
+        channel_lut.at(i) = clamp_u8(std::clamp(value * gain, 0.0, 1.0) * detail::kU8MaxReal);
+      }
+    }
+    map_channel_lut8(image, lut, 3U);
   }
   return {};
 }

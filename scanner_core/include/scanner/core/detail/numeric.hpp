@@ -2,6 +2,7 @@
 #define SCANNER_CORE_DETAIL_NUMERIC_HPP
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -29,10 +30,18 @@ inline constexpr std::uint32_t kByteMask = 0xFFU;
 inline constexpr std::uint32_t kLowNibbleMask = 0x0FU;
 inline constexpr std::uint32_t kWordMask = 0xFFFFU;
 inline constexpr std::uint32_t kU8Max = 255U;
+inline constexpr std::uint32_t kU8ValueCount = 256U;
 inline constexpr std::uint32_t kU16Max = 65535U;
 inline constexpr std::uint32_t kU16ValueCount = 65536U;
 inline constexpr double kU8MaxReal = 255.0;
 inline constexpr double kU16MaxReal = 65535.0;
+inline constexpr std::array<double, kU8ValueCount> kUnitU8Samples = [] -> std::array<double, kU8ValueCount> {
+  std::array<double, kU8ValueCount> values{};
+  for (std::uint32_t i = 0; i < kU8ValueCount; ++i) {
+    values.at(i) = static_cast<double>(i) / kU8MaxReal;
+  }
+  return values;
+}();
 inline constexpr double kU8ToU16Scale = 257.0;
 inline constexpr double kHalf = 0.5;
 inline constexpr double kUnitValueFloor = 1.0e-6;
