@@ -84,15 +84,24 @@ if (SCANNER_BUILD_CLI)
                 "-DSCANNER_GPU_SUPPORTS_VULKAN=${SCANNER_GPU_SUPPORTS_VULKAN}"
                 "-DSCANNER_HAVE_METAL=${SCANNER_HAVE_METAL}"
                 "-DSCANNER_HAVE_VULKAN=${SCANNER_HAVE_VULKAN}"
+                "-DSCANNER_HAVE_CLI_SYSTEM_PAPERS=${SCANNER_HAVE_CLI_SYSTEM_PAPERS}"
+                "-DSCANNER_HAVE_CLI_APP_PAPER_STORAGE=${SCANNER_HAVE_CLI_APP_PAPER_STORAGE}"
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_cli_contract.cmake
     )
 endif()
 
 if (SCANNER_TARGET_MACOS AND SCANNER_BUILD_CLI AND SCANNER_XCRUN_EXECUTABLE)
+    add_executable(scanner_paper_fixture src/paper_fixture.cpp)
+    target_link_libraries(scanner_paper_fixture PRIVATE scanner_cli_common scanner_warnings)
+    if (NOT SCANNER_HAVE_CLI_APP_PAPER_STORAGE)
+        target_sources(scanner_paper_fixture PRIVATE
+            ${CMAKE_SOURCE_DIR}/scanner_cli/app_paper_storage/storage.cpp
+        )
+    endif()
     add_test(
         NAME scanner_paper_swift_interop
         COMMAND ${CMAKE_COMMAND}
-                "-DTEST_EXE=$<TARGET_FILE:scanner_tests>"
+                "-DTEST_EXE=$<TARGET_FILE:scanner_paper_fixture>"
                 "-DPROJECT_ROOT=${CMAKE_SOURCE_DIR}"
                 "-DXCRUN=${SCANNER_XCRUN_EXECUTABLE}"
                 "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/paper-swift-interop"

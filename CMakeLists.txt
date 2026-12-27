@@ -51,6 +51,15 @@ elseif (SCANNER_TARGET_WINDOWS OR SCANNER_TARGET_LINUX)
     set(SCANNER_GPU_SUPPORTS_VULKAN ON)
 endif()
 
+# Optional CLI capability support policy. These variables describe which CLI extensions the
+# target platform currently adapts; build options and actual inclusion are tracked separately.
+set(SCANNER_CLI_SUPPORTS_SYSTEM_PAPERS OFF)
+set(SCANNER_CLI_SUPPORTS_APP_PAPER_STORAGE OFF)
+if (SCANNER_TARGET_MACOS)
+    set(SCANNER_CLI_SUPPORTS_SYSTEM_PAPERS ON)
+    set(SCANNER_CLI_SUPPORTS_APP_PAPER_STORAGE ON)
+endif()
+
 option(SCANNER_ENABLE_MOCK "Build the in-memory mock transport backend" ON)
 option(SCANNER_ENABLE_LIBUSB "Build the libusb transport backend when supported by the target"
        ${SCANNER_TRANSPORT_SUPPORTS_LIBUSB})
@@ -60,6 +69,13 @@ option(SCANNER_ENABLE_METAL "Build the Metal GPU image-processing backend when s
        ${SCANNER_GPU_SUPPORTS_METAL})
 option(SCANNER_ENABLE_VULKAN "Build the Vulkan GPU image-processing backend when supported by the target"
        ${SCANNER_GPU_SUPPORTS_VULKAN})
+
+option(SCANNER_ENABLE_CLI_SYSTEM_PAPERS
+       "Build CLI system-paper enumeration through the platform print service"
+       OFF)
+option(SCANNER_ENABLE_CLI_APP_PAPER_STORAGE
+       "Build CLI custom-paper storage shared with the companion application"
+       OFF)
 
 if (SCANNER_ENABLE_LIBUSB AND NOT SCANNER_TRANSPORT_SUPPORTS_LIBUSB)
     message(FATAL_ERROR
@@ -81,6 +97,16 @@ if (SCANNER_ENABLE_VULKAN AND NOT SCANNER_GPU_SUPPORTS_VULKAN)
         "SCANNER_ENABLE_VULKAN=ON violates this target's GPU support policy "
         "(SCANNER_GPU_SUPPORTS_VULKAN=OFF)")
 endif()
+if (SCANNER_ENABLE_CLI_SYSTEM_PAPERS AND NOT SCANNER_CLI_SUPPORTS_SYSTEM_PAPERS)
+    message(FATAL_ERROR
+        "SCANNER_ENABLE_CLI_SYSTEM_PAPERS=ON violates this target's CLI capability support policy "
+        "(SCANNER_CLI_SUPPORTS_SYSTEM_PAPERS=OFF)")
+endif()
+if (SCANNER_ENABLE_CLI_APP_PAPER_STORAGE AND NOT SCANNER_CLI_SUPPORTS_APP_PAPER_STORAGE)
+    message(FATAL_ERROR
+        "SCANNER_ENABLE_CLI_APP_PAPER_STORAGE=ON violates this target's CLI capability support policy "
+        "(SCANNER_CLI_SUPPORTS_APP_PAPER_STORAGE=OFF)")
+endif()
 
 # Actual implementations included in product targets by this configuration. HAVE is always a
 # subset of the target platform support set after the validation above.
@@ -89,6 +115,8 @@ set(SCANNER_HAVE_LIBUSB ${SCANNER_ENABLE_LIBUSB})
 set(SCANNER_HAVE_USBSCAN ${SCANNER_ENABLE_USBSCAN})
 set(SCANNER_HAVE_METAL ${SCANNER_ENABLE_METAL})
 set(SCANNER_HAVE_VULKAN ${SCANNER_ENABLE_VULKAN})
+set(SCANNER_HAVE_CLI_SYSTEM_PAPERS ${SCANNER_ENABLE_CLI_SYSTEM_PAPERS})
+set(SCANNER_HAVE_CLI_APP_PAPER_STORAGE ${SCANNER_ENABLE_CLI_APP_PAPER_STORAGE})
 
 function(scanner_apply_transport_build_definitions target)
     target_compile_definitions(${target} PRIVATE
@@ -102,6 +130,13 @@ function(scanner_apply_gpu_build_definitions target)
     target_compile_definitions(${target} PRIVATE
         SCANNER_HAVE_METAL=$<BOOL:${SCANNER_HAVE_METAL}>
         SCANNER_HAVE_VULKAN=$<BOOL:${SCANNER_HAVE_VULKAN}>
+    )
+endfunction()
+
+function(scanner_apply_cli_build_definitions target)
+    target_compile_definitions(${target} PUBLIC
+        SCANNER_HAVE_CLI_SYSTEM_PAPERS=$<BOOL:${SCANNER_HAVE_CLI_SYSTEM_PAPERS}>
+        SCANNER_HAVE_CLI_APP_PAPER_STORAGE=$<BOOL:${SCANNER_HAVE_CLI_APP_PAPER_STORAGE}>
     )
 endfunction()
 
@@ -200,9 +235,6 @@ endif()
 add_subdirectory(scanner_transport/registry)
 if (SCANNER_BUILD_CLI)
     add_subdirectory(scanner_cli)
-    if (SCANNER_TARGET_MACOS)
-        add_subdirectory(platform/macos/cli)
-    endif()
 endif()
 if (BUILD_TESTING)
     add_subdirectory(scanner_tests)

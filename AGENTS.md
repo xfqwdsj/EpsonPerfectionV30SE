@@ -15,8 +15,8 @@
 - `scanner_core/` 提供传输抽象、V30 SE 驱动、固件策略、扫描计划、图像处理接口与 C ABI。核心不依赖具体 USB 实现或平台 UI。
 - `scanner_core/image/` 中的 `scanner_image` 是 CPU 参考管线，`scanner_image_gpu` 提供共享 GPU 编排和按平台编译的加速后端。CPU 结果是语义参考；GPU 后端必须保留声明的回退与错误契约。
 - `scanner_transport/` 中的各后端实现 `scanner::core::Transport`。registry 根据当前构建组合安装、查询并创建后端；核心不能静默替换不可用后端。
-- `scanner_cli/` 分为平台无关的 `scanner_cli_common` 与通用前端 `scanner_cli`。平台 URL、纸张、权限和目录通过 `PlatformServices` 注入，不进入共享命令实现。
-- `platform/` 只承担操作系统集成。当前包含 macOS 原生应用 `V30Scan` 和 `v30scan-macos-cli`；平台应用的业务规则仍应收敛到核心或共享命令层。
+- `scanner_cli/` 包含平台无关命令层 `scanner_cli_common`、CLI 入口 `scanner_cli` 与按能力组织的可选纸张模块（`system_papers/`、`app_paper_storage/`）。平台 URL、纸张、权限和目录通过 `PlatformServices` 注入，不进入共享命令实现；纸张扩展由独立编译选项选择。
+- `platform/` 只承担操作系统集成。当前包含 macOS 原生应用 `V30Scan`；平台应用的业务规则仍应收敛到核心或共享命令层。
 - `research/` 由 `.gitignore` 整体排除，用于探针、下载包、解包产物、抓包和实验日志。正式文档只保留结论、来源与可复查证据。
 
 ## 构建与验证

@@ -24,11 +24,13 @@ void test_transport_registry_contract();
 void test_c_api_diagnostics();
 
 #if SCANNER_HAVE_CLI_COMMON
+void test_cli_optional_paper_capabilities();
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
 void test_cli_custom_paper_persistence();
+#endif
 #if SCANNER_HAVE_MOCK
 void test_cli_recipe_persistence_and_diagnostics();
 #endif
-auto run_paper_fixture_command(int argc, char* const* argv) -> int;
 #endif
 
 #endif // SCANNER_TESTS_SRC_TEST_CASES_HPP

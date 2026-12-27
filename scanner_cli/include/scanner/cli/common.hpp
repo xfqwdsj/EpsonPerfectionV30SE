@@ -37,34 +37,28 @@ struct PaperSpec {
 
 /** @brief Platform hooks supplied by a CLI frontend. */
 struct PlatformServices {
+  /** @brief Reports whether a transport backend is installed and available at runtime. */
   std::function<bool(scanner_transport_backend)> transport_backend_available;
+  /** @brief Creates a transport from a backend factory installed in the registry. */
   std::function<std::shared_ptr<core::Transport>(scanner_transport_backend)> create_transport;
+  /** @brief Enumerates USB devices through a transport backend. */
   std::function<core::Result<std::vector<core::UsbDeviceInfo>>(
     scanner_transport_backend, std::uint16_t, std::uint16_t)>
     enumerate_devices;
+  /**
+   * @brief Optional system-paper provider supplied when system papers are compiled in.
+   * @details Ignored when the CLI is built without SCANNER_HAVE_CLI_SYSTEM_PAPERS.
+   */
   std::function<std::vector<PaperSpec>()> system_papers;
+  /**
+   * @brief Optional shared application data directory supplied when custom storage is compiled in.
+   * @details Ignored when the CLI is built without SCANNER_HAVE_CLI_APP_PAPER_STORAGE.
+   */
   std::function<std::filesystem::path()> app_data_directory;
 };
 
 /** @brief Returns the built-in legal paper sizes for the V30 SE bed. */
 [[nodiscard]] auto builtin_papers() -> std::vector<PaperSpec>;
-
-/**
- * @brief Loads the shared application custom paper list from a data directory.
- * @param app_data_directory Application support directory; empty disables persistence.
- * @return Parsed custom paper entries; malformed lines are skipped.
- */
-[[nodiscard]] auto load_custom_papers(const std::filesystem::path& app_data_directory)
-  -> std::vector<PaperSpec>;
-
-/**
- * @brief Saves the shared application custom paper list.
- * @param app_data_directory Application support directory.
- * @param papers Custom paper entries to persist.
- * @return Success or file-system error.
- */
-[[nodiscard]] auto save_custom_papers(const std::filesystem::path& app_data_directory,
-                                      const std::vector<PaperSpec>& papers) -> Result<void>;
 
 /**
  * @brief Checks whether paper dimensions fit the legal V30 SE scan bed range.

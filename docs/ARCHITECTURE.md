@@ -10,8 +10,8 @@
 | 核心层 | `scanner_core` | 传输抽象、V30 SE 驱动、固件策略、协议规划、图像管线接口、C ABI 与诊断。 |
 | 传输层 | `scanner_transport_libusb`、`scanner_transport_usbscan`、`scanner_transport_mock` | 实现 `scanner::core::Transport`；不解释扫描协议。 |
 | 组合层 | `scanner_transport_registry` | 按当前 CMake 组合安装后端、查询状态并通过稳定后端枚举创建传输。 |
-| 命令层 | `scanner_cli_common` | 平台无关命令分发、持久化与输出；通过 `PlatformServices` 接收平台能力。 |
-| 平台层 | `platform/` | 操作系统权限、设备枚举、系统纸张、原生界面和平台 CLI 前端。 |
+| 命令层 | `scanner_cli_common`、`scanner_cli` | 平台无关命令分发、持久化与输出；按能力编译系统纸张和应用共享存储模块，通过 `PlatformServices` 接收平台能力。 |
+| 平台层 | `platform/` | 操作系统权限、设备枚举、原生界面与系统服务。 |
 
 `scanner_core` 不链接具体传输实现。libusb、Windows usbscan 与 mock 后端都依赖核心的 `Transport` 接口；registry 在构建期选择实际链接的实现。因此同一套驱动与 C ABI 可以运行在实体设备、内存 mock 或其他传输实现上。
 
@@ -33,11 +33,11 @@ CMake 的 `SCANNER_ENABLE_*` 选择本次构建包含的实现，配置期拒绝
 
 ## 命令行与平台边界
 
-`scanner_cli_common` 只依赖核心和抽象平台服务。`PlatformServices` 注入的内容包括可用传输后端、传输创建函数、系统纸张查询以及应用数据目录。这样，通用 `scanner_cli` 与平台 CLI 使用同一套参数解析、扫描流程、后处理、recipe 和纸张持久化逻辑，而 PrintCore、平台设备枚举与沙盒容器路径保留在平台前端。
+`scanner_cli_common` 只依赖核心和抽象平台服务。`PlatformServices` 注入可用传输后端、传输创建函数、设备枚举、系统纸张查询以及应用数据目录。`scanner_cli` 入口复用同一套参数解析、扫描流程、后处理、recipe 和纸张持久化逻辑。系统纸张查询与应用共享存储是按能力组织的可选编译模块：目标平台通过 `SCANNER_CLI_SUPPORTS_*` 表示已适配实现，`SCANNER_ENABLE_CLI_*` 选择本次是否编入，`SCANNER_HAVE_CLI_*` 记录实际结果。当前 macOS 在 `scanner_cli/system_papers/printcore.cpp` 提供 PrintCore 实现、在 `scanner_cli/app_paper_storage/macos.cpp` 解析 V30Scan 容器目录，并由 `scanner_cli/app_paper_storage/storage.cpp` 维护 `custom-papers.v30` 读写契约；对应能力编入时，这些源码、平台框架和相关子命令与纸张来源才进入构建、命令分发和帮助。其他平台可以在同一能力目录下提供适配实现。
 
 CLI 文本输出遵循稳定的流约定：正常结果和帮助信息写入 stdout，错误与实时进度写入 stderr，真正编码后的图像仍写入文件。诊断展示在 CLI 层完成，核心只提供状态、诊断 ID 与结构化载荷。枚举和载荷定义在 C 头文件中供 C23、C++23 与 Swift 共享；Swift 使用闭合枚举进行穷举，CLI 也以编译期完整 switch 检查诊断覆盖。
 
-`platform/` 是操作系统适配层，不承担协议或算法实现。平台应用负责应用生命周期、权限、原生界面、系统纸张和文件访问，并通过稳定 C ABI 或共享命令层接入核心。当前 macOS 应用与平台 CLI 的组成方式、Xcode/CMake 集成以及系统权限边界，见 [platform/macos/README.md](../platform/macos/README.md)。
+`platform/` 是操作系统适配层，不承担协议或算法实现。平台应用负责应用生命周期、权限、原生界面、文件访问与操作系统接入，并通过稳定 C ABI 或共享命令层接入核心。当前 macOS 应用的组成方式、Xcode/CMake 集成以及系统权限边界，见 [platform/macos/README.md](../platform/macos/README.md)。
 
 ## 默认值与效果归属
 

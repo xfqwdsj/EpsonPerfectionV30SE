@@ -1,5 +1,5 @@
 if(NOT DEFINED TEST_EXE OR NOT EXISTS "${TEST_EXE}")
-    message(FATAL_ERROR "scanner_tests executable is missing: ${TEST_EXE}")
+    message(FATAL_ERROR "scanner_paper_fixture executable is missing: ${TEST_EXE}")
 endif()
 if(NOT DEFINED PROJECT_ROOT OR NOT EXISTS "${PROJECT_ROOT}/platform/macos/V30Scan/PaperSupport.swift")
     message(FATAL_ERROR "PROJECT_ROOT is invalid: ${PROJECT_ROOT}")

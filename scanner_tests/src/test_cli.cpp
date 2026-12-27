@@ -3,28 +3,32 @@
 #include "scanner/scanner_diagnostics.h"
 #include "test_cases.hpp"
 #include "test_support.hpp"
-#include <cstdio>
 #include <ios>
 #include <memory>
 
 #if SCANNER_HAVE_CLI_COMMON
-#include "diagnostic_format.hpp"
 #include "scanner/cli/common.hpp"
-#include "scanner/core/error.hpp"
-#include "scanner/scanner_transport_support.h"
 #include "scanner/transport/registry.hpp"
 #include "scanner/transport/registry_c_api.h"
 
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+#include "diagnostic_format.hpp"
+#include "scanner/cli/app_paper_storage.hpp"
+#include "scanner/core/error.hpp"
+#include "scanner/scanner_transport_support.h"
 #include <array>
-#include <bit>
+#include <span>
+#endif
+#if SCANNER_HAVE_MOCK
 #include <charconv>
+#endif
+
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <print>
-#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -32,7 +36,6 @@
 
 using namespace scanner_test;
 
-#if SCANNER_HAVE_MOCK
 namespace {
 [[nodiscard]] auto make_test_cli_services() -> scanner::cli::PlatformServices {
   scanner::cli::PlatformServices services;
@@ -51,8 +54,120 @@ namespace {
 }
 
 } // namespace
+
+void test_cli_optional_paper_capabilities() {
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  auto directory = std::filesystem::temp_directory_path() / ("v30se_cli_optional_" + std::to_string(stamp));
+  std::error_code error;
+  std::filesystem::create_directories(directory, error);
+  EXPECT_FALSE(static_cast<bool>(error));
+
+  constexpr double width_inches = 1.0;
+  constexpr double height_inches = 1.0;
+  {
+    std::ofstream custom(directory / "custom-papers.v30", std::ios::trunc);
+    custom << "V30Scan-CustomPapers-1\n"
+              "custom.optional\tOptional Custom\t1\t1\n";
+  }
+
+  scanner::cli::PlatformServices services = make_test_cli_services();
+  services.system_papers = [] -> std::vector<scanner::cli::PaperSpec> {
+    return {
+      scanner::cli::PaperSpec{
+        .id = "system.optional",
+        .name = "Optional System",
+        .width_inches = width_inches,
+        .height_inches = height_inches,
+        .source = scanner::cli::PaperSource::system,
+      },
+    };
+  };
+  services.app_data_directory = [&directory] -> std::filesystem::path { return directory; };
+
+  const auto scan_paper = [&](const scanner::cli::PlatformServices& scan_services,
+                              const std::string_view paper,
+                              const std::string_view output_name) -> int {
+    return scanner::cli::run_cli(
+      {
+        "mock-scan",
+        "--output",
+        (directory / std::string(output_name)).string(),
+        "--dpi",
+        "100",
+        "--processing",
+        "cpu",
+        "--paper",
+        std::string(paper),
+      },
+      scan_services);
+  };
+
+  EXPECT_EQ(scanner::cli::run_cli({"papers", "list"}, services), 0);
+  EXPECT_EQ(scan_paper(services, "builtin.photo4x6", "builtin.png"), 0);
+  EXPECT_EQ(scan_paper(services, "1x1", "inline.png"), 0);
+
+#if SCANNER_HAVE_CLI_SYSTEM_PAPERS
+  EXPECT_EQ(scan_paper(services, "system.optional", "system.png"), 0);
+#else
+  EXPECT_TRUE(scan_paper(services, "system.optional", "system.png") != 0);
 #endif
 
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+  EXPECT_EQ(scan_paper(services, "custom.optional", "custom.png"), 0);
+#else
+  EXPECT_TRUE(scan_paper(services, "custom.optional", "custom.png") != 0);
+#endif
+
+  auto no_system = services;
+  no_system.system_papers = [] -> std::vector<scanner::cli::PaperSpec> {
+    return std::vector<scanner::cli::PaperSpec>{};
+  };
+  EXPECT_EQ(scan_paper(no_system, "builtin.photo4x6", "no-system.png"), 0);
+
+  const int add_result = scanner::cli::run_cli({"papers", "add", "Optional Paper", "1x1"}, services);
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+  EXPECT_EQ(add_result, 0);
+  const auto stored = scanner::cli::load_custom_papers(directory);
+  EXPECT_EQ(stored.size(), std::size_t{2U});
+  std::string added_id;
+  for (const auto& paper : stored) {
+    if (paper.name == "Optional Paper") {
+      added_id = paper.id;
+    }
+  }
+  EXPECT_FALSE(added_id.empty());
+  if (!added_id.empty()) {
+    EXPECT_EQ(scanner::cli::run_cli({"papers", "delete", added_id}, services), 0);
+  }
+  EXPECT_EQ(scanner::cli::load_custom_papers(directory).size(), std::size_t{1U});
+
+  auto no_storage = services;
+  no_storage.app_data_directory = {};
+  EXPECT_TRUE(scanner::cli::run_cli({"papers", "add", "No Storage", "1x1"}, no_storage) != 0);
+  EXPECT_TRUE(scanner::cli::run_cli({"papers", "delete", "custom.optional"}, no_storage) != 0);
+
+  auto empty_storage = services;
+  empty_storage.app_data_directory = [] -> std::filesystem::path { return std::filesystem::path{}; };
+  EXPECT_TRUE(scanner::cli::run_cli({"papers", "add", "Empty Storage", "1x1"}, empty_storage) != 0);
+
+  auto blocked_path = directory / "blocked-path";
+  {
+    std::ofstream blocked(blocked_path, std::ios::trunc);
+    blocked << "not a directory\n";
+  }
+  auto blocked_storage = services;
+  blocked_storage.app_data_directory = [&blocked_path] -> std::filesystem::path { return {blocked_path}; };
+  EXPECT_TRUE(scanner::cli::run_cli({"papers", "add", "Blocked", "1x1"}, blocked_storage) != 0);
+#else
+  EXPECT_TRUE(add_result != 0);
+  EXPECT_TRUE(scanner::cli::run_cli({"papers", "delete", "custom.optional"}, services) != 0);
+#endif
+
+  std::filesystem::remove_all(directory, error);
+  EXPECT_FALSE(static_cast<bool>(error));
+}
+
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
 void test_cli_custom_paper_persistence() {
 #if SCANNER_TRANSPORT_SUPPORTS_USBSCAN
   constexpr std::array<std::int64_t, 2U> allowed_backend_ids{0, 2};
@@ -127,6 +242,7 @@ void test_cli_custom_paper_persistence() {
   std::filesystem::remove_all(directory, error);
   EXPECT_FALSE(static_cast<bool>(error));
 }
+#endif
 
 #if SCANNER_HAVE_MOCK
 namespace {
@@ -269,53 +385,4 @@ void test_cli_recipe_persistence_and_diagnostics() {
   EXPECT_FALSE(static_cast<bool>(error));
 }
 #endif
-
-auto run_paper_fixture_command(const int argc, char* const* argv) -> int {
-  const std::span arguments(argv, static_cast<std::size_t>(argc > 0 ? argc : 0));
-  if (arguments.size() < 2) {
-    return -1;
-  }
-  const std::string_view command = arguments.subspan(1, 1).front();
-  if (command != "--write-paper-fixture" && command != "--verify-paper-fixture") {
-    return -1;
-  }
-  if (arguments.size() != 3) {
-    std::println(stderr, "{} requires a directory argument", command);
-    return 2;
-  }
-
-  constexpr double width_inches = 100.0 / 25.4;
-  constexpr double height_inches = 200.0 / 25.4;
-  const std::filesystem::path directory = arguments.subspan(2, 1).front();
-  if (command == "--write-paper-fixture") {
-    const std::vector papers{
-      scanner::cli::PaperSpec{
-        .id = "custom.cpp",
-        .name = "C++ Paper",
-        .width_inches = width_inches,
-        .height_inches = height_inches,
-        .source = scanner::cli::PaperSource::custom,
-      },
-    };
-    if (const auto saved = scanner::cli::save_custom_papers(directory, papers); !saved) {
-      std::println(stderr, "paper fixture write failed: {}", saved.error().message);
-      return 1;
-    }
-    return 0;
-  }
-
-  const auto loaded = scanner::cli::load_custom_papers(directory);
-  if (loaded.size() != 1) {
-    std::println(stderr, "paper fixture read failed: expected 1 entry, got {}", loaded.size());
-    return 1;
-  }
-  if (const auto& paper = loaded.front();
-      paper.id != "custom.swift" || paper.name != "Swift Paper" ||
-      std::bit_cast<std::uint64_t>(paper.width_inches) != std::bit_cast<std::uint64_t>(width_inches) ||
-      std::bit_cast<std::uint64_t>(paper.height_inches) != std::bit_cast<std::uint64_t>(height_inches)) {
-    std::println(stderr, "paper fixture read failed: Swift values did not round-trip exactly");
-    return 1;
-  }
-  return 0;
-}
 #endif

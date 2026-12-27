@@ -12,7 +12,7 @@
 - [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md)：V30 SE 驱动来源、协议结论、固件证据与实体机验证结果。
 - [docs/gpu_backend.md](docs/gpu_backend.md)：GPU 图像处理契约、后端选择规则与 Metal/Vulkan 实现。
 - [platform/README.md](platform/README.md)：平台层的职责和权限边界。
-- [platform/macos/README.md](platform/macos/README.md)：V30Scan、macOS 平台 CLI 与 Xcode/CMake 集成。
+- [platform/macos/README.md](platform/macos/README.md)：V30Scan 与 Xcode/CMake 集成。
 
 ## 仓库结构
 
@@ -24,9 +24,9 @@
 | `scanner_transport/usbscan/` | Windows still-image 类驱动 `usbscan.sys` 的传输后端，保留系统扫描仪驱动绑定。 |
 | `scanner_transport/mock/` | 内存传输后端，用于无硬件测试和 Debug 演示。 |
 | `scanner_transport/registry/` | 按构建组合安装并查询传输后端，再按稳定后端枚举创建 `Transport`。 |
-| `scanner_cli/` | `scanner_cli_common` 平台无关命令层和通用薄前端 `scanner_cli`。 |
+| `scanner_cli/` | `scanner_cli_common` 平台无关命令层、CLI 前端 `scanner_cli`，以及按能力组织的可选纸张模块。 |
 | `scanner_tests/` | 核心、C ABI、CLI、图像处理与纸张互操作的 CTest 测试。 |
-| `platform/` | 操作系统相关的应用、权限、系统纸张、界面和平台 CLI；当前实现为 `platform/macos/`。 |
+| `platform/` | 操作系统相关的应用、权限、界面与系统服务；当前实现为 `platform/macos/`。 |
 | `docs/` | 面向使用者和维护者的正式文档。 |
 
 `research/` 是本地研究过程目录，由 `.gitignore` 整体排除。探针、下载包、抓包和实验日志不进入版本库，只把可复查的结论与来源写入正式报告。
@@ -51,11 +51,13 @@ Release 使用 `dev-release`。`debug` 预设启用 `SCANNER_ENABLE_MOCK`，`rel
 
 macOS 默认启用 `SCANNER_ENABLE_METAL`，需要 vcpkg 提供的 host `slangc` 和 Xcode Metal 工具链；Windows/Linux 默认启用 `SCANNER_ENABLE_VULKAN`，需要 host `slangc`、Vulkan loader/headers 与满足 Vulkan 1.2 的驱动。两种后端都可分别设为 `OFF`，得到只使用 CPU 管线的核心构建；`SCANNER_HAVE_*` 由 CMake 明确提供实际编译状态。
 
+CLI 的系统纸张查询和应用共享存储同样按能力组合：目标平台以 `SCANNER_CLI_SUPPORTS_SYSTEM_PAPERS` / `SCANNER_CLI_SUPPORTS_APP_PAPER_STORAGE` 声明已适配实现，`SCANNER_ENABLE_CLI_SYSTEM_PAPERS` / `SCANNER_ENABLE_CLI_APP_PAPER_STORAGE` 选择是否编入，结果以 `SCANNER_HAVE_CLI_*` 表达。`scanner_cli` 始终提供扫描流程、图像处理、内置纸张与显式尺寸；启用系统纸张查询后追加系统纸张来源，启用应用共享存储后追加应用共享自定义纸张来源与 `papers add` / `papers delete`。两个选项默认关闭；macOS 当前适配这两项扩展，可按需分别或组合开启。PrintCore 所需系统 Framework 仅在系统纸张能力编入时链接。
+
 `V30Scan` 的 Xcode 工程通过外部构建目标调用同一套 CMake 构建，不维护第二套源文件列表。构建方式与权限说明见 [platform/macos/README.md](platform/macos/README.md)。
 
 ## 命令行
 
-`scanner_cli_common` 实现平台无关命令；`scanner_cli` 是通用前端，`v30scan-macos-cli` 在 macOS 上额外注入 PrintCore 系统纸张和应用数据目录。后端命令根据当前链接的后端动态显示，未编译的后端不会出现在帮助中。真实设备命令仅在真实传输后端可用时出现，不会因真实后端缺失而回落到 mock；内存后端通过独立的 `mock-scan` 显式选择。
+`scanner_cli_common` 实现平台无关命令；`scanner_cli` 提供 CLI 前端，通过 `PlatformServices` 注入设备枚举、传输创建、系统纸张查询与应用共享数据目录。帮助与命令分发以实际编入的能力为准：默认配置只列出内置纸张，编入对应扩展后追加系统/自定义纸张来源和 `papers add` / `papers delete`。后端命令根据当前构建实际编入且可用的传输后端动态显示，未编译的后端不会出现在帮助中。真实设备命令仅在真实传输后端可用时出现，不会因真实后端缺失而回落到 mock；内存后端通过独立的 `mock-scan` 显式选择。
 
 ```sh
 cmake --build --preset dev-debug
@@ -70,20 +72,20 @@ cmake --build --preset dev-debug
   --firmware /path/to/Esfw8B.bin --output scan.png
 ```
 
-每个前端的 `--help` 列出当前构建可用的命令和参数。扫描结果可输出处理后的 PNG、PPM、PGM，也可通过 `--raw-output` 保存未经主机阴影校准的机器原始 RGB；扫描与后处理参数可保存为 recipe，在应用和 CLI 间共享。CLI 帮助中的默认值与应用默认值来自同一核心默认值定义。
+`scanner_cli --help` 列出当前构建实际可用的命令和参数。扫描结果可输出处理后的 PNG、PPM、PGM，也可通过 `--raw-output` 保存未经主机阴影校准的机器原始 RGB；扫描与后处理参数可保存为 recipe，在应用和 CLI 间共享。CLI 帮助中的默认值与应用默认值来自同一核心默认值定义。
 
 ## 质量检查
 
 仓库根目录的 `.clang-format` 与 `.clang-tidy` 是 C/C++/Objective-C++ 的格式和静态检查配置。格式化与检查均基于实际编译数据库，头文件通过真实翻译单元覆盖：
 
 ```sh
-find scanner_core scanner_transport scanner_cli scanner_tests platform/macos/cli \
+find scanner_core scanner_transport scanner_cli scanner_tests \
   -type f \( -name '*.c' -o -name '*.h' -o -name '*.hpp' -o -name '*.cpp' -o -name '*.mm' \) \
   -print0 | xargs -0 clang-format --dry-run --Werror
 
 run-clang-tidy -p cmake-build-debug -quiet \
   -clang-tidy-binary "$(command -v clang-tidy)" \
-  -source-filter '^(?!.*/(?:cmake-)?build[^/]*/).*/(?:scanner_core|scanner_transport|scanner_cli|scanner_tests|platform/macos/cli)/'
+  -source-filter '^(?!.*/(?:cmake-)?build[^/]*/).*/(?:scanner_core|scanner_transport|scanner_cli|scanner_tests)/'
 ```
 
 Windows PowerShell 的 `run-clang-tidy` 会把编译数据库路径规范化为反斜杠，过滤表达式相应使用 Windows 路径分隔符：

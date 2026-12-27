@@ -19,6 +19,10 @@
 #include "scanner/scanner_gpu_support.h"
 #include "scanner/scanner_transport_support.h"
 
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+#include "scanner/cli/app_paper_storage.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -68,7 +72,6 @@ constexpr int kProgressReportStepPercent = 10;
 constexpr double kMinPaperInches = 0.25;
 constexpr double kMaxPaperWidthInches = 8.5;
 constexpr double kMaxPaperHeightInches = 11.7;
-constexpr std::string_view kCustomPaperMagic = "V30Scan-CustomPapers-1";
 constexpr std::string_view kRecipeMagic = "V30Scan-Recipe-1";
 
 [[nodiscard]] auto has_transport_backend(const PlatformServices& services,
@@ -801,10 +804,6 @@ auto output_path(const std::vector<std::string>& args) -> std::optional<std::fil
   return std::nullopt;
 }
 
-auto custom_papers_path(const std::filesystem::path& app_data_directory) -> std::filesystem::path {
-  return app_data_directory / "custom-papers.v30";
-}
-
 auto source_name(const PaperSource source) -> std::string_view {
   switch (source) {
   case PaperSource::builtin:
@@ -826,6 +825,30 @@ auto source_from_name(const std::string_view text) -> PaperSource {
     return PaperSource::custom;
   }
   return PaperSource::builtin;
+}
+
+[[nodiscard]] constexpr auto paper_catalog_help() noexcept -> std::string_view {
+#if SCANNER_HAVE_CLI_SYSTEM_PAPERS && SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+  return "built-in, system, and custom paper sizes";
+#elif SCANNER_HAVE_CLI_SYSTEM_PAPERS
+  return "built-in and system paper sizes";
+#elif SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+  return "built-in and custom paper sizes";
+#else
+  return "built-in paper sizes";
+#endif
+}
+
+[[nodiscard]] constexpr auto paper_id_source_help() noexcept -> std::string_view {
+#if SCANNER_HAVE_CLI_SYSTEM_PAPERS && SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+  return "built-in, system, or custom paper ID";
+#elif SCANNER_HAVE_CLI_SYSTEM_PAPERS
+  return "built-in or system paper ID";
+#elif SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+  return "built-in or custom paper ID";
+#else
+  return "built-in paper ID";
+#endif
 }
 
 [[nodiscard]] auto format_round_trip(const double value) -> std::string {
@@ -923,8 +946,9 @@ auto make_paper_from_map(const std::map<std::string, std::string>& values,
   return paper;
 }
 
-auto available_papers(const PlatformServices& services) -> std::vector<PaperSpec> {
+auto available_papers([[maybe_unused]] const PlatformServices& services) -> std::vector<PaperSpec> {
   std::vector<PaperSpec> papers = builtin_papers();
+#if SCANNER_HAVE_CLI_SYSTEM_PAPERS
   if (services.system_papers) {
     for (auto paper : services.system_papers()) {
       paper.source = PaperSource::system;
@@ -934,6 +958,8 @@ auto available_papers(const PlatformServices& services) -> std::vector<PaperSpec
       papers.push_back(std::move(paper));
     }
   }
+#endif
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
   if (services.app_data_directory) {
     for (auto paper : load_custom_papers(services.app_data_directory())) {
       if (const auto valid = validate_paper(paper); !valid) {
@@ -942,6 +968,7 @@ auto available_papers(const PlatformServices& services) -> std::vector<PaperSpec
       papers.push_back(std::move(paper));
     }
   }
+#endif
   return papers;
 }
 
@@ -2192,6 +2219,7 @@ auto run_papers_list(const std::vector<std::string>& rest, const PlatformService
   return 0;
 }
 
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
 auto run_papers_add(const std::vector<std::string>& rest,
                     const std::filesystem::path& directory,
                     std::vector<PaperSpec>& custom) -> int {
@@ -2260,6 +2288,7 @@ auto run_papers_delete(const std::vector<std::string>& rest,
   std::println("deleted {}", rest.front());
   return 0;
 }
+#endif
 
 auto run_papers(const std::vector<std::string>& args, const PlatformServices& services) -> int {
   std::vector<std::string> rest = args;
@@ -2271,18 +2300,20 @@ auto run_papers(const std::vector<std::string>& args, const PlatformServices& se
   if (action == "list") {
     return run_papers_list(rest, services);
   }
-  if (!services.app_data_directory) {
-    std::println(stderr, "error: persistent custom paper storage is not available in this CLI build");
-    return 1;
-  }
-  const auto directory = services.app_data_directory();
-  auto custom = load_custom_papers(directory);
-  if (action == "add") {
-    return run_papers_add(rest, directory, custom);
-  }
-  if (action == "delete") {
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+  if (action == "add" || action == "delete") {
+    if (!services.app_data_directory) {
+      std::println(stderr, "error: custom paper storage is not configured for this CLI frontend");
+      return 1;
+    }
+    const auto directory = services.app_data_directory();
+    auto custom = load_custom_papers(directory);
+    if (action == "add") {
+      return run_papers_add(rest, directory, custom);
+    }
     return run_papers_delete(rest, directory, custom);
   }
+#endif
   std::println(stderr, "unknown papers action: {}", action);
   return 1;
 }
@@ -2313,97 +2344,6 @@ auto validate_paper_dimensions(const double width_inches, const double height_in
       .status = SCANNER_STATUS_INVALID_ARGUMENT,
       .message =
         "paper dimensions must be finite, at least 0.25 in, and within 8.5 x 11.7 in for the V30 SE bed",
-    });
-  }
-  return {};
-}
-
-auto load_custom_papers(const std::filesystem::path& app_data_directory) -> std::vector<PaperSpec> {
-  std::vector<PaperSpec> papers;
-  if (app_data_directory.empty()) {
-    return papers;
-  }
-  std::ifstream input(custom_papers_path(app_data_directory));
-  if (!input) {
-    return papers;
-  }
-  std::string line;
-  if (!std::getline(input, line) || trim_copy(line) != kCustomPaperMagic) {
-    return papers;
-  }
-  while (std::getline(input, line)) {
-    if (trim_copy(line).empty()) {
-      continue;
-    }
-    std::array<std::string, 4> fields;
-    std::size_t start = 0;
-    for (auto& field : fields) {
-      if (const auto end = line.find('\t', start); end == std::string::npos) {
-        field = line.substr(start);
-        start = line.size();
-      } else {
-        field = line.substr(start, end - start);
-        start = end + 1;
-      }
-      field = trim_copy(field);
-    }
-    PaperSpec paper;
-    paper.id = fields.at(0);
-    paper.name = fields.at(1);
-    paper.source = PaperSource::custom;
-    if (!parse_number_trimmed(fields.at(2), paper.width_inches) ||
-        !parse_number_trimmed(fields.at(3), paper.height_inches)) {
-      continue;
-    }
-    if (auto const valid = validate_paper(paper); !valid) {
-      continue;
-    }
-    papers.push_back(std::move(paper));
-  }
-  return papers;
-}
-
-auto save_custom_papers(const std::filesystem::path& app_data_directory, const std::vector<PaperSpec>& papers)
-  -> Result<void> {
-  if (app_data_directory.empty()) {
-    return std::unexpected(
-      Error{.status = SCANNER_STATUS_INVALID_ARGUMENT, .message = "custom paper storage directory is empty"});
-  }
-  std::error_code error;
-  std::filesystem::create_directories(app_data_directory, error);
-  if (error) {
-    return std::unexpected(Error{
-      .status = SCANNER_STATUS_IO,
-      .message = "unable to create custom paper directory: " + error.message(),
-    });
-  }
-  const auto destination = custom_papers_path(app_data_directory);
-  const auto temporary = destination.string() + ".tmp";
-  std::ofstream output(temporary, std::ios::trunc);
-  if (!output) {
-    return std::unexpected(
-      Error{.status = SCANNER_STATUS_IO, .message = "unable to create custom paper file"});
-  }
-  output << kCustomPaperMagic << '\n';
-  for (const auto& paper : papers) {
-    if (const auto valid = validate_paper(paper); !valid) {
-      continue;
-    }
-    output << sanitize_field(paper.id) << '\t' << sanitize_field(paper.name) << '\t'
-           << format_round_trip(paper.width_inches) << '\t' << format_round_trip(paper.height_inches) << '\n';
-  }
-  output.close();
-  if (!output) {
-    return std::unexpected(
-      Error{.status = SCANNER_STATUS_IO, .message = "failed while writing custom paper file"});
-  }
-  std::filesystem::rename(temporary, destination, error);
-  if (error) {
-    std::error_code remove_error;
-    std::filesystem::remove(temporary, remove_error);
-    return std::unexpected(Error{
-      .status = SCANNER_STATUS_IO,
-      .message = "unable to replace custom paper file: " + error.message(),
     });
   }
   return {};
@@ -2459,13 +2399,17 @@ void print_usage(const PlatformServices& services) {
   if (has_native_backend) {
     std::print("  scan --output FILE [options]        Capture a real USB device\n");
   }
-  std::print("  papers [list]                       List built-in/system/custom paper sizes\n"
-             "  papers add NAME WIDTHxHEIGHT[mm]    Save a custom paper size to app persistence\n"
-             "  papers delete ID                    Delete a saved custom paper size\n\n"
+  std::print("  papers [list]                       List {}\n", paper_catalog_help());
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+  std::print("  papers add NAME WIDTHxHEIGHT[mm|in] Save a custom paper size to app persistence\n"
+             "  papers delete ID                    Delete a saved custom paper size\n");
+#endif
+  std::print("\n"
              "Scan and capture options:\n"
              "  --output FILE                       Processed .png/.ppm/.pgm output (required for scan)\n"
              "  --raw-output FILE                   Save uncalibrated RGB machine output before processing\n"
-             "  --paper ID|WIDTHxHEIGHT[mm|in]      Scan area; pixel size follows paper and DPI\n");
+             "  --paper ID|WIDTHxHEIGHT[mm|in]      Scan area using {} or explicit dimensions\n",
+             paper_id_source_help());
   std::print(
     "  --width N --height N                Explicit capture pixel dimensions "
     "(default A4 at captured DPI: {} x {} at {} DPI)\n"
@@ -2492,9 +2436,10 @@ void print_usage(const PlatformServices& services) {
     core::defaults::kPostprocessDefaults.calibration_enabled ? "on" : "off",
     core::defaults::kPostprocessDefaults.calibration_strength);
   std::print("Geometry and scaling:\n"
-             "  --crop X,Y,W,H                      Normalized source crop in [0, 1]\n"
-             "  --target-paper ID|WIDTHxHEIGHT      Output paper target at capture DPI\n"
-             "  --output-size WxH                   Explicit output canvas in pixels\n"
+             "  --crop X,Y,W,H                      Normalized source crop in [0, 1]\n");
+  std::print("  --target-paper ID|WIDTHxHEIGHT      Output paper target using {} or explicit dimensions\n",
+             paper_id_source_help());
+  std::print("  --output-size WxH                   Explicit output canvas in pixels\n"
              "  --scale-mode fill|fit|stretch       Proportional crop, proportional pad, or non-uniform\n"
              "  --recipe-save FILE                  Persist scan and post-process options\n"
              "  --recipe-load FILE                  Load recipe defaults before CLI overrides\n\n"

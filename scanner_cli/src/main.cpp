@@ -7,6 +7,9 @@
 #include "scanner/transport/registry.hpp"
 #include "scanner/transport/registry_c_api.h"
 
+#if SCANNER_HAVE_CLI_SYSTEM_PAPERS || SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+#include "scanner/cli/platform.hpp"
+#endif
 #if SCANNER_HAVE_LIBUSB
 #include "scanner/transport/libusb_transport.hpp"
 #endif
@@ -116,6 +119,12 @@ auto main(const int argc, char** argv) -> int {
       return scanner::transport::create_transport(backend);
     };
     services.enumerate_devices = enumerate_devices;
+#if SCANNER_HAVE_CLI_SYSTEM_PAPERS
+    services.system_papers = scanner::cli::enumerate_platform_system_papers;
+#endif
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
+    services.app_data_directory = scanner::cli::resolve_platform_app_data_directory;
+#endif
     return scanner::cli::run_cli(args, services);
   } catch (const std::exception& error) {
     return report_fatal("fatal", error.what());

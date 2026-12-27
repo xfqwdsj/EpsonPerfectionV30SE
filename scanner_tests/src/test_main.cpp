@@ -7,16 +7,8 @@
 #include <exception>
 #include <print>
 
-auto main(const int argc, char* const* argv) -> int {
+auto main() -> int {
   try {
-#if SCANNER_HAVE_CLI_COMMON
-    if (const int fixture_result = run_paper_fixture_command(argc, argv); fixture_result >= 0) {
-      return fixture_result;
-    }
-#else
-    (void)argc;
-    (void)argv;
-#endif
     test_transport_registry_contract();
     (void)scanner_mock_install_transport_backend();
     test_little_endian_decoders();
@@ -40,7 +32,10 @@ auto main(const int argc, char* const* argv) -> int {
     test_c_api();
     test_c_api_diagnostics();
 #if SCANNER_HAVE_CLI_COMMON
+    test_cli_optional_paper_capabilities();
+#if SCANNER_HAVE_CLI_APP_PAPER_STORAGE
     test_cli_custom_paper_persistence();
+#endif
 #if SCANNER_HAVE_MOCK
     test_cli_recipe_persistence_and_diagnostics();
 #endif

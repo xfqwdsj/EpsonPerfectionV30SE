@@ -11,7 +11,7 @@ Checks: >
   portability-*,
   readability-*
 WarningsAsErrors: ''
-HeaderFilterRegex: '(scanner_core|scanner_transport|scanner_cli|scanner_tests|platform/macos/cli)/'
+HeaderFilterRegex: '(scanner_core|scanner_transport|scanner_cli|scanner_tests)/'
 FormatStyle: file
 CheckOptions:
   - key: bugprone-signed-bitwise.IgnorePositiveIntegerLiterals
