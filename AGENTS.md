@@ -25,7 +25,7 @@
 
 ```sh
 cmake --preset dev-debug
-cmake --build --preset dev-debug -j4
+cmake --build --preset dev-debug
 ctest --preset dev-debug --output-on-failure
 ```
 
