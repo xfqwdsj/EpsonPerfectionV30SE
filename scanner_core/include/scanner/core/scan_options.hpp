@@ -7,6 +7,7 @@
 #include "scanner/core/types.hpp"
 
 #include <array>
+#include <cstdint>
 #include <string_view>
 
 namespace scanner::core {

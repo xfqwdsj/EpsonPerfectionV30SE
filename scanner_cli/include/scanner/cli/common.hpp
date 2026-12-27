@@ -5,6 +5,7 @@
 #include "scanner/core/transport.hpp"
 #include "scanner/scanner_c_api.h"
 
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>

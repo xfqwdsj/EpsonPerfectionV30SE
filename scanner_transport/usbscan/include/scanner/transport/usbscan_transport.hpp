@@ -4,6 +4,7 @@
 #include "scanner/core/error.hpp"
 #include "scanner/core/transport.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 

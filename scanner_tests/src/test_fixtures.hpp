@@ -4,6 +4,7 @@
 #include "test_support.hpp"
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string_view>

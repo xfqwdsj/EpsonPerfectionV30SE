@@ -5,6 +5,12 @@
  * Public C ABI header. C consumers require C23 or later; C++ consumers require C++23 or later.
  */
 
+#ifdef __cplusplus
+#include <cstdint>
+#else
+#include <stdint.h>
+#endif
+
 #include "scanner/scanner_diagnostics.h"
 
 // Fixed C ABI buffer capacity.

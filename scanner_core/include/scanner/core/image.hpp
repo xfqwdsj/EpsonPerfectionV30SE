@@ -5,6 +5,7 @@
 #include "scanner/core/scan_options.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <vector>
 

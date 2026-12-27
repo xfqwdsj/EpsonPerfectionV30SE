@@ -5,6 +5,7 @@
 #include "scanner/core/error.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
