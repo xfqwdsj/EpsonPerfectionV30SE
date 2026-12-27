@@ -259,8 +259,10 @@ auto encode_png(const Image& image, std::ostream& output, const std::span<const 
   }
 
   std::vector<png_bytep> rows(image.height);
+  // converted_rows owns the buffers referenced by rows; it must outlive write_png_payload.
+  // ReSharper disable once CppTooWideScope
+  std::vector<std::vector<png_byte>> converted_rows;
   if (image.format == PixelFormat::gray16 || image.format == PixelFormat::rgb16) {
-    std::vector<std::vector<png_byte>> converted_rows;
     converted_rows.resize(image.height);
     for (std::uint32_t y = 0; y < image.height; ++y) {
       const auto source = image.row(y);
