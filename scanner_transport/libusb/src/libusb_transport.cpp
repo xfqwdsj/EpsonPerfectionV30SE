@@ -19,9 +19,11 @@
 #include <libusb.h>
 #include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -59,8 +61,53 @@ struct HandleDeleter {
   }
 };
 
+struct DeviceListDeleter {
+  void operator()(libusb_device** list) const noexcept {
+    if (list != nullptr) {
+      libusb_free_device_list(list, 1);
+    }
+  }
+};
+
+struct ConfigDescriptorDeleter {
+  void operator()(libusb_config_descriptor* config) const noexcept {
+    if (config != nullptr) {
+      libusb_free_config_descriptor(config);
+    }
+  }
+};
+
 using ContextPtr = std::unique_ptr<libusb_context, ContextDeleter>;
 using HandlePtr = std::unique_ptr<libusb_device_handle, HandleDeleter>;
+using DeviceListPtr = std::unique_ptr<libusb_device*, DeviceListDeleter>;
+using ConfigDescriptorPtr = std::unique_ptr<libusb_config_descriptor, ConfigDescriptorDeleter>;
+
+class AcquiredInterface {
+public:
+  AcquiredInterface() = default;
+
+  ~AcquiredInterface() { reset(); }
+
+  AcquiredInterface(const AcquiredInterface&) = delete;
+  auto operator=(const AcquiredInterface&) -> AcquiredInterface& = delete;
+  AcquiredInterface(AcquiredInterface&&) = delete;
+  auto operator=(AcquiredInterface&&) -> AcquiredInterface& = delete;
+
+  void reset() noexcept {
+    if (handle && claimed) {
+      (void)libusb_release_interface(handle.get(), static_cast<int>(interface_number));
+      claimed = false;
+    }
+    handle.reset();
+  }
+
+  HandlePtr handle;
+  std::uint8_t interface_number{0};
+  bool claimed{false};
+};
+
+static_assert(std::is_nothrow_move_assignable_v<UsbDeviceInfo>);
+static_assert(std::is_nothrow_move_constructible_v<core::Result<UsbDeviceInfo>>);
 
 [[nodiscard]] auto read_string(libusb_device_handle* handle, const std::uint8_t index) -> std::string {
   if (index == 0 || handle == nullptr) {
@@ -86,9 +133,13 @@ struct EndpointSelection {
 
 [[nodiscard]] auto find_bulk_endpoints(libusb_device* device) -> EndpointSelection {
   EndpointSelection selection;
-  libusb_config_descriptor* config = nullptr;
-  if (device == nullptr || libusb_get_config_descriptor(device, 0, &config) != LIBUSB_SUCCESS ||
-      config == nullptr) {
+  if (device == nullptr) {
+    return selection;
+  }
+  libusb_config_descriptor* raw_config = nullptr;
+  const int config_rc = libusb_get_config_descriptor(device, 0, &raw_config);
+  ConfigDescriptorPtr const config(raw_config);
+  if (config_rc != LIBUSB_SUCCESS || !config) {
     return selection;
   }
 
@@ -123,7 +174,6 @@ struct EndpointSelection {
       break;
     }
   }
-  libusb_free_config_descriptor(config);
   return selection;
 }
 
@@ -233,8 +283,9 @@ auto LibUsbTransport::enumerate(std::uint16_t vendor_id, std::uint16_t product_i
   }
   ContextPtr const context(raw);
 
-  libusb_device** list = nullptr;
-  const auto count = libusb_get_device_list(context.get(), &list);
+  libusb_device** raw_list = nullptr;
+  const auto count = libusb_get_device_list(context.get(), &raw_list);
+  DeviceListPtr const device_list(raw_list);
   if (count < 0) {
     return std::unexpected(core::make_libusb_error(SCANNER_STATUS_IO,
                                                    SCANNER_DIAGNOSTIC_LIBUSB_DEVICE_LIST_FAILED,
@@ -242,8 +293,10 @@ auto LibUsbTransport::enumerate(std::uint16_t vendor_id, std::uint16_t product_i
                                                    static_cast<int>(count)));
   }
 
+  const auto devices_span =
+    count > 0 ? std::span(device_list.get(), static_cast<std::size_t>(count)) : std::span<libusb_device*>{};
   std::vector<UsbDeviceInfo> devices;
-  for (libusb_device* const device : std::span(list, static_cast<std::size_t>(count))) {
+  for (libusb_device* const device : devices_span) {
     libusb_device_descriptor descriptor{};
     if (libusb_get_device_descriptor(device, &descriptor) != LIBUSB_SUCCESS) {
       continue;
@@ -253,12 +306,11 @@ auto LibUsbTransport::enumerate(std::uint16_t vendor_id, std::uint16_t product_i
     }
     libusb_device_handle* raw_handle = nullptr;
     const int open_rc = libusb_open(device, &raw_handle);
-    HandlePtr const temporary(raw_handle);
+    HandlePtr const temporary(open_rc == LIBUSB_SUCCESS ? raw_handle : nullptr);
     if (auto info = describe_device(device, open_rc == LIBUSB_SUCCESS ? temporary.get() : nullptr); info) {
       devices.push_back(std::move(*info));
     }
   }
-  libusb_free_device_list(list, 1);
   return devices;
 }
 
@@ -277,8 +329,9 @@ auto LibUsbTransport::open(const core::TransportOpenOptions& options) -> core::R
   impl_->pending_read.clear();
   impl_->pending_read_offset = 0;
 
-  libusb_device** list = nullptr;
-  const auto count = libusb_get_device_list(impl_->context.get(), &list);
+  libusb_device** raw_list = nullptr;
+  const auto count = libusb_get_device_list(impl_->context.get(), &raw_list);
+  DeviceListPtr const device_list(raw_list);
   if (count < 0) {
     return std::unexpected(core::make_libusb_error(SCANNER_STATUS_IO,
                                                    SCANNER_DIAGNOSTIC_LIBUSB_DEVICE_LIST_FAILED,
@@ -286,12 +339,12 @@ auto LibUsbTransport::open(const core::TransportOpenOptions& options) -> core::R
                                                    static_cast<int>(count)));
   }
 
-  HandlePtr chosen;
-  UsbDeviceInfo chosen_info;
+  const auto devices_span =
+    count > 0 ? std::span(device_list.get(), static_cast<std::size_t>(count)) : std::span<libusb_device*>{};
   scanner_usb_operation last_operation = SCANNER_USB_OPERATION_NONE;
   std::int32_t last_error_code = 0;
 
-  for (libusb_device* const device : std::span(list, static_cast<std::size_t>(count))) {
+  for (libusb_device* const device : devices_span) {
     libusb_device_descriptor descriptor{};
     if (libusb_get_device_descriptor(device, &descriptor) != LIBUSB_SUCCESS) {
       continue;
@@ -313,27 +366,31 @@ auto LibUsbTransport::open(const core::TransportOpenOptions& options) -> core::R
       last_error_code = 0;
       continue;
     }
-    const auto& info = *info_result;
-    if (!options.serial.empty() && info.serial != options.serial) {
+    UsbDeviceInfo candidate_info = std::move(*info_result);
+    if (!options.serial.empty() && candidate_info.serial != options.serial) {
       continue;
     }
 
-    if ((options.bus_number != 0 || options.address != 0) && options.allow_bus_address_match) {
-      if (info.bus_number != options.bus_number || info.address != options.address) {
-        continue;
-      }
+    if ((options.bus_number != 0 || options.address != 0) && options.allow_bus_address_match &&
+        (candidate_info.bus_number != options.bus_number || candidate_info.address != options.address)) {
+      continue;
     }
 
+    // Prepare every fallible return value before changing device state or claiming the
+    // interface. All state changes below are non-throwing, and AcquiredInterface releases a
+    // claimed interface on any exception before ownership is fully committed to Impl.
+    core::Result<UsbDeviceInfo> returned_info(std::in_place, candidate_info);
+
 #ifdef __linux__
-    if (libusb_kernel_driver_active(handle.get(), info.interface_number) == 1) {
-      (void)libusb_detach_kernel_driver(handle.get(), info.interface_number);
+    if (libusb_kernel_driver_active(handle.get(), candidate_info.interface_number) == 1) {
+      (void)libusb_detach_kernel_driver(handle.get(), candidate_info.interface_number);
     }
 #endif
     int active_configuration = -1;
     if (const int get_config_rc = libusb_get_configuration(handle.get(), &active_configuration);
         get_config_rc == LIBUSB_SUCCESS &&
-        std::cmp_not_equal(active_configuration, info.configuration_value)) {
-      if (const int set_rc = libusb_set_configuration(handle.get(), info.configuration_value);
+        std::cmp_not_equal(active_configuration, candidate_info.configuration_value)) {
+      if (const int set_rc = libusb_set_configuration(handle.get(), candidate_info.configuration_value);
           set_rc != LIBUSB_SUCCESS) {
         last_operation = SCANNER_USB_OPERATION_OPEN;
         last_error_code = set_rc;
@@ -341,34 +398,33 @@ auto LibUsbTransport::open(const core::TransportOpenOptions& options) -> core::R
       }
     }
 
-    if (const int claim_rc = libusb_claim_interface(handle.get(), info.interface_number);
+    AcquiredInterface acquired;
+    acquired.handle = std::move(handle);
+    if (const int claim_rc =
+          libusb_claim_interface(acquired.handle.get(), static_cast<int>(candidate_info.interface_number));
         claim_rc != LIBUSB_SUCCESS) {
       last_operation = SCANNER_USB_OPERATION_OPEN;
       last_error_code = claim_rc;
       continue;
     }
-    chosen = std::move(handle);
-    chosen_info = info;
-    impl_->claimed = true;
-    break;
+    acquired.interface_number = candidate_info.interface_number;
+    acquired.claimed = true;
+
+    impl_->info = std::move(candidate_info);
+    impl_->handle = std::move(acquired.handle);
+    impl_->claimed = std::exchange(acquired.claimed, false);
+    impl_->opened = true;
+    return returned_info;
   }
 
-  libusb_free_device_list(list, 1);
-  if (!chosen) {
-    return std::unexpected(core::make_usb_device_error(SCANNER_STATUS_DEVICE_MISMATCH,
-                                                       SCANNER_DIAGNOSTIC_USB_NO_MATCHING_DEVICE,
-                                                       options.vendor_id,
-                                                       options.product_id,
-                                                       0,
-                                                       0,
-                                                       last_operation,
-                                                       last_error_code));
-  }
-
-  impl_->handle = std::move(chosen);
-  impl_->info = chosen_info;
-  impl_->opened = true;
-  return chosen_info;
+  return std::unexpected(core::make_usb_device_error(SCANNER_STATUS_DEVICE_MISMATCH,
+                                                     SCANNER_DIAGNOSTIC_USB_NO_MATCHING_DEVICE,
+                                                     options.vendor_id,
+                                                     options.product_id,
+                                                     0,
+                                                     0,
+                                                     last_operation,
+                                                     last_error_code));
 }
 
 auto LibUsbTransport::close() noexcept -> core::Result<void> {
@@ -376,9 +432,9 @@ auto LibUsbTransport::close() noexcept -> core::Result<void> {
     return {};
   }
   if (impl_->handle && impl_->claimed) {
-    (void)libusb_release_interface(impl_->handle.get(), impl_->info.interface_number);
-    impl_->claimed = false;
+    (void)libusb_release_interface(impl_->handle.get(), static_cast<int>(impl_->info.interface_number));
   }
+  impl_->claimed = false;
   impl_->handle.reset();
   impl_->opened = false;
   impl_->info = {};
@@ -532,13 +588,30 @@ void LibUsbTransport::clear_cancel() noexcept {
 
 } // namespace scanner::transport
 
+namespace {
+
+template <typename Fn> [[nodiscard]] auto guarded_libusb_c_api(Fn&& fn) noexcept -> scanner_result {
+  try {
+    return std::forward<Fn>(fn)();
+  } catch (const std::bad_alloc&) {
+    return scanner::core::make_c_error(SCANNER_STATUS_OUT_OF_MEMORY, SCANNER_DIAGNOSTIC_OUT_OF_MEMORY);
+  } catch (...) {
+    return scanner::core::make_c_error(SCANNER_STATUS_INTERNAL, SCANNER_DIAGNOSTIC_UNEXPECTED_EXCEPTION);
+  }
+}
+
+} // namespace
+
 extern "C" auto scanner_libusb_install_transport_backend(void) -> int {
-  scanner::core::register_transport_factory(SCANNER_TRANSPORT_BACKEND_LIBUSB,
-                                            [] -> std::shared_ptr<scanner::core::Transport> {
-                                              return std::static_pointer_cast<scanner::core::Transport>(
-                                                std::make_shared<scanner::transport::LibUsbTransport>());
-                                            });
-  return 0;
+  const auto result = guarded_libusb_c_api([] -> scanner_result {
+    scanner::core::register_transport_factory(SCANNER_TRANSPORT_BACKEND_LIBUSB,
+                                              [] -> std::shared_ptr<scanner::core::Transport> {
+                                                return std::static_pointer_cast<scanner::core::Transport>(
+                                                  std::make_shared<scanner::transport::LibUsbTransport>());
+                                              });
+    return scanner::core::make_c_success();
+  });
+  return static_cast<int>(result.status);
 }
 
 extern "C" auto scanner_libusb_enumerate_devices(const std::uint16_t vendor_id,
@@ -559,46 +632,49 @@ extern "C" auto scanner_libusb_enumerate_devices(const std::uint16_t vendor_id,
     return make_c_result(make_error(SCANNER_STATUS_INVALID_ARGUMENT, SCANNER_DIAGNOSTIC_NULL_POINTER));
   }
 
-  const auto enumerated = scanner::transport::LibUsbTransport::enumerate(vendor_id, product_id);
-  if (!enumerated) {
-    return make_c_result(enumerated.error());
-  }
+  return guarded_libusb_c_api([&] -> scanner_result {
+    const auto enumerated = scanner::transport::LibUsbTransport::enumerate(vendor_id, product_id);
+    if (!enumerated) {
+      return make_c_result(enumerated.error());
+    }
 
-  *out_count = enumerated->size();
-  if (out_devices == nullptr) {
+    const auto required = enumerated->size();
+    if (out_devices == nullptr) {
+      *out_count = required;
+      return make_c_success();
+    }
+    if (capacity < required) {
+      *out_count = required;
+      return make_c_result(make_size_error(
+        SCANNER_STATUS_BUFFER_TOO_SMALL, SCANNER_DIAGNOSTIC_OUTPUT_BUFFER_TOO_SMALL, required, capacity));
+    }
+
+    auto destination_output = std::span(out_devices, required).begin();
+    for (const auto& enumerated_device : *enumerated) {
+      const auto& [source_vendor_id,
+                   source_product_id,
+                   bus_number,
+                   address,
+                   configuration_value,
+                   interface_number,
+                   bulk_in_endpoint,
+                   bulk_out_endpoint,
+                   product,
+                   serial] = enumerated_device;
+      auto& destination = *destination_output++;
+      std::memset(&destination, 0, sizeof(destination));
+      destination.vendor_id = source_vendor_id;
+      destination.product_id = source_product_id;
+      destination.bus_number = bus_number;
+      destination.address = address;
+      destination.configuration_value = configuration_value;
+      destination.interface_number = interface_number;
+      destination.bulk_in_endpoint = bulk_in_endpoint;
+      destination.bulk_out_endpoint = bulk_out_endpoint;
+      scanner::transport::copy_c_string(destination.product, product);
+      scanner::transport::copy_c_string(destination.serial, serial);
+    }
+    *out_count = required;
     return make_c_success();
-  }
-  if (capacity < enumerated->size()) {
-    return make_c_result(make_size_error(SCANNER_STATUS_BUFFER_TOO_SMALL,
-                                         SCANNER_DIAGNOSTIC_OUTPUT_BUFFER_TOO_SMALL,
-                                         enumerated->size(),
-                                         capacity));
-  }
-
-  auto destination_output = std::span(out_devices, enumerated->size()).begin();
-  for (const auto& enumerated_device : *enumerated) {
-    const auto& [source_vendor_id,
-                 source_product_id,
-                 bus_number,
-                 address,
-                 configuration_value,
-                 interface_number,
-                 bulk_in_endpoint,
-                 bulk_out_endpoint,
-                 product,
-                 serial] = enumerated_device;
-    auto& destination = *destination_output++;
-    std::memset(&destination, 0, sizeof(destination));
-    destination.vendor_id = source_vendor_id;
-    destination.product_id = source_product_id;
-    destination.bus_number = bus_number;
-    destination.address = address;
-    destination.configuration_value = configuration_value;
-    destination.interface_number = interface_number;
-    destination.bulk_in_endpoint = bulk_in_endpoint;
-    destination.bulk_out_endpoint = bulk_out_endpoint;
-    scanner::transport::copy_c_string(destination.product, product);
-    scanner::transport::copy_c_string(destination.serial, serial);
-  }
-  return make_c_success();
+  });
 }

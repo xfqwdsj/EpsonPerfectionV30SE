@@ -83,3 +83,67 @@ if (APPLE AND SCANNER_BUILD_CLI AND SCANNER_XCRUN_EXECUTABLE)
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_paper_swift_interop.cmake
     )
 endif()
+
+if (SCANNER_TRANSPORT_SUPPORTS_LIBUSB AND NOT SCANNER_LIBUSB_INCLUDE_DIR)
+    find_path(SCANNER_LIBUSB_INCLUDE_DIR NAMES libusb.h PATH_SUFFIXES libusb-1.0)
+    if (NOT SCANNER_LIBUSB_INCLUDE_DIR)
+        message(FATAL_ERROR
+            "libusb.h was not found for scanner transport tests. Install libusb or provide "
+            "CMAKE_PREFIX_PATH pointing at an installation with libusb.h."
+        )
+    endif()
+endif()
+
+add_executable(scanner_transport_exception_tests
+    src/transport_exception_tests.cpp
+    src/allocation_injection.cpp
+    src/test_framework.cpp
+    ${CMAKE_SOURCE_DIR}/scanner_transport/mock/src/mock_transport.cpp
+    ${CMAKE_SOURCE_DIR}/scanner_transport/registry/src/transport_registry.cpp
+)
+if (SCANNER_TRANSPORT_SUPPORTS_LIBUSB)
+    target_sources(scanner_transport_exception_tests PRIVATE
+        src/fake_libusb.cpp
+        ${CMAKE_SOURCE_DIR}/scanner_transport/libusb/src/libusb_transport.cpp
+    )
+    target_include_directories(scanner_transport_exception_tests SYSTEM PRIVATE
+        ${SCANNER_LIBUSB_INCLUDE_DIR}
+    )
+endif()
+target_include_directories(scanner_transport_exception_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/scanner_core/include
+    ${CMAKE_SOURCE_DIR}/scanner_core/src
+    ${CMAKE_SOURCE_DIR}/scanner_transport/mock/include
+    ${CMAKE_SOURCE_DIR}/scanner_transport/registry/include
+    ${CMAKE_SOURCE_DIR}/scanner_transport/libusb/include
+)
+target_compile_definitions(scanner_transport_exception_tests PRIVATE
+    SCANNER_HAVE_MOCK=1
+    SCANNER_HAVE_LIBUSB=$<BOOL:${SCANNER_TRANSPORT_SUPPORTS_LIBUSB}>
+    SCANNER_HAVE_USBSCAN=0
+)
+target_link_libraries(scanner_transport_exception_tests PRIVATE
+    scanner_core
+    scanner_warnings
+)
+target_compile_features(scanner_transport_exception_tests PRIVATE cxx_std_23)
+add_test(NAME scanner_transport_exception_tests COMMAND scanner_transport_exception_tests)
+
+if (SCANNER_TRANSPORT_SUPPORTS_LIBUSB)
+    add_library(scanner_libusb_header_c23_test OBJECT src/libusb_header_c23.c)
+    target_include_directories(scanner_libusb_header_c23_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/scanner_core/include
+        ${CMAKE_SOURCE_DIR}/scanner_transport/libusb/include
+    )
+    target_link_libraries(scanner_libusb_header_c23_test PRIVATE scanner_warnings)
+    target_compile_features(scanner_libusb_header_c23_test PRIVATE c_std_23)
+
+    add_library(scanner_libusb_header_cpp23_test OBJECT src/libusb_header_cpp23.cpp)
+    target_include_directories(scanner_libusb_header_cpp23_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/scanner_core/include
+        ${CMAKE_SOURCE_DIR}/scanner_transport/libusb/include
+    )
+    target_link_libraries(scanner_libusb_header_cpp23_test PRIVATE scanner_warnings)
+    target_compile_features(scanner_libusb_header_cpp23_test PRIVATE cxx_std_23)
+endif()

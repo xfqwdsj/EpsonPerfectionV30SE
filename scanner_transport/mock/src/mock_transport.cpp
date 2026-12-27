@@ -21,6 +21,7 @@
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <utility>
 #include <vector>
@@ -493,11 +494,28 @@ void MockTransport::clear_cancel() noexcept {
 
 } // namespace scanner::core
 
-extern "C" auto scanner_mock_install_transport_backend() -> int {
-  scanner::core::register_transport_factory(SCANNER_TRANSPORT_BACKEND_MOCK,
-                                            [] -> std::shared_ptr<scanner::core::Transport> {
-                                              return std::static_pointer_cast<scanner::core::Transport>(
-                                                std::make_shared<scanner::core::MockTransport>());
-                                            });
-  return 0;
+namespace {
+
+template <typename Fn> [[nodiscard]] auto guarded_mock_c_api(Fn&& fn) noexcept -> scanner_result {
+  try {
+    return std::forward<Fn>(fn)();
+  } catch (const std::bad_alloc&) {
+    return scanner::core::make_c_error(SCANNER_STATUS_OUT_OF_MEMORY, SCANNER_DIAGNOSTIC_OUT_OF_MEMORY);
+  } catch (...) {
+    return scanner::core::make_c_error(SCANNER_STATUS_INTERNAL, SCANNER_DIAGNOSTIC_UNEXPECTED_EXCEPTION);
+  }
+}
+
+} // namespace
+
+extern "C" auto scanner_mock_install_transport_backend(void) -> int {
+  const auto result = guarded_mock_c_api([] -> scanner_result {
+    scanner::core::register_transport_factory(SCANNER_TRANSPORT_BACKEND_MOCK,
+                                              [] -> std::shared_ptr<scanner::core::Transport> {
+                                                return std::static_pointer_cast<scanner::core::Transport>(
+                                                  std::make_shared<scanner::core::MockTransport>());
+                                              });
+    return scanner::core::make_c_success();
+  });
+  return static_cast<int>(result.status);
 }
