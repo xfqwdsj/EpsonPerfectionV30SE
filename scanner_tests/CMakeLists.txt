@@ -193,3 +193,16 @@ target_include_directories(scanner_header_contract_cpp23_test PRIVATE
 )
 target_link_libraries(scanner_header_contract_cpp23_test PRIVATE scanner_warnings)
 target_compile_features(scanner_header_contract_cpp23_test PRIVATE cxx_std_23)
+
+if (SCANNER_HAVE_VULKAN)
+    add_executable(scanner_vulkan_no_icd_regression src/vulkan_no_icd_regression.cpp)
+    target_link_libraries(scanner_vulkan_no_icd_regression PRIVATE
+        scanner_core
+        scanner_warnings
+    )
+    target_compile_features(scanner_vulkan_no_icd_regression PRIVATE cxx_std_23)
+    add_test(NAME scanner_vulkan_no_icd_regression COMMAND scanner_vulkan_no_icd_regression)
+    set_tests_properties(scanner_vulkan_no_icd_regression PROPERTIES
+        ENVIRONMENT "VK_LOADER_DRIVERS_DISABLE=*"
+    )
+endif()

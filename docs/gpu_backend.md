@@ -37,7 +37,7 @@ Metal 后端使用进程级 `MTLDevice`、命令队列和 compute pipeline 缓�
 
 Vulkan 后端使用原生 Vulkan C API、Vulkan 1.2 和 SPIR-V 1.5。构建时为清单中的全部入口生成并检查 SPIR-V 与反射 JSON：反射得到 uniform block 的实际大小、工作线程尺寸和连续的 descriptor set 0 绑定。SPIR-V 与元数据作为构建产物嵌入 C++ 源文件，运行时不需要 `slangc`、Slang 源码或外部着色器文件。
 
-设备初始化（单次进程内惰性执行）查询实际物理设备和 compute 队列，拒绝 CPU/软件设备，并查询、启用 `shaderInt8`、`shaderInt16`、8 位及 16 位 storage buffer 访问特性。默认优先离散 GPU，其次集成/虚拟 GPU；`SCANNER_VULKAN_DEVICE` 可设置为物理设备序号或设备名称的大小写不敏感子串，以显式选择适配器。设置 `SCANNER_VULKAN_VALIDATION=1` 且运行环境提供 `VK_LAYER_KHRONOS_validation` 与 `VK_EXT_debug_utils` 时启用 Vulkan validation layer。设备可用性查询仅在找到满足所需特性的硬件适配器时报告可用。
+设备初始化（单次进程内惰性执行）查询实际物理设备和 compute 队列，拒绝 CPU/软件设备，并查询、启用 `shaderInt8`、`shaderInt16`、8 位及 16 位 storage buffer 访问特性。默认优先离散 GPU，其次集成/虚拟 GPU；`SCANNER_VULKAN_DEVICE` 可设置为物理设备序号或设备名称的大小写不敏感子串，以显式选择适配器。设置 `SCANNER_VULKAN_VALIDATION=1` 且运行环境提供 `VK_LAYER_KHRONOS_validation` 与 `VK_EXT_debug_utils` 时启用 Vulkan validation layer。设备可用性查询仅在找到满足所需特性的硬件适配器时报告可用。初始化阶段区分驱动、层、扩展或必需特性的不可用（`not_supported`）、内存耗尽（`out_of_memory`）与其他初始化/执行错误（`image`），结构化诊断保留失败阶段和原始 `VkResult`。
 
 缓冲采用显式所有权并按大小缓存后端内已释放且无在途命令引用的分配以复用，支持非 coherent 映射内存：写入执行 flush，回读前执行 invalidate。每次 dispatch 的参数块复制到后端拥有的 uniform 参数 arena，按 `minUniformBufferOffsetAlignment` 对齐，并按反射 uniform block 大小零填充尾部；descriptor range 由反射得到的 uniform block 大小确定。创建 descriptor set、pipeline 和 command buffer 前检查队列、描述符及内存限制；`VkResult` 通过 `PlatformErrorPayload` 保留，诊断 ID 区分实例、设备、管线、命令和内存阶段。
 

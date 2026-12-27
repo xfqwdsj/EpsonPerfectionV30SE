@@ -59,11 +59,25 @@ constexpr VkBufferUsageFlags kStorageBufferUsage =
   return result == VK_SUCCESS;
 }
 
-[[nodiscard]] auto map_allocation_status(const VkResult result) noexcept -> scanner_status {
+// Resource, command, and execution failures are IMAGE except for explicit Vulkan OOM results.
+[[nodiscard]] auto map_operation_status(const VkResult result) noexcept -> scanner_status {
   if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
     return SCANNER_STATUS_OUT_OF_MEMORY;
   }
   return SCANNER_STATUS_IMAGE;
+}
+
+// Unavailable drivers, layers, extensions, and required features are NOT_SUPPORTED during init.
+[[nodiscard]] auto map_initialization_status(const VkResult result) noexcept -> scanner_status {
+  switch (result) {
+  case VK_ERROR_INCOMPATIBLE_DRIVER:
+  case VK_ERROR_LAYER_NOT_PRESENT:
+  case VK_ERROR_EXTENSION_NOT_PRESENT:
+  case VK_ERROR_FEATURE_NOT_PRESENT:
+    return SCANNER_STATUS_NOT_SUPPORTED;
+  default:
+    return map_operation_status(result);
+  }
 }
 
 [[nodiscard]] auto make_vulkan_error(const scanner_status status,
@@ -327,8 +341,9 @@ BufferAllocation::~BufferAllocation() noexcept {
   std::uint32_t loader_version = VK_API_VERSION_1_0;
   if (const VkResult version_result = vkEnumerateInstanceVersion(&loader_version);
       !vulkan_succeeded(version_result)) {
-    fail(
-      map_allocation_status(version_result), SCANNER_DIAGNOSTIC_GPU_VULKAN_INSTANCE_FAILED, version_result);
+    fail(map_initialization_status(version_result),
+         SCANNER_DIAGNOSTIC_GPU_VULKAN_INSTANCE_FAILED,
+         version_result);
     return false;
   }
   if (loader_version < VK_API_VERSION_1_2) {
@@ -394,8 +409,9 @@ BufferAllocation::~BufferAllocation() noexcept {
 
   if (const VkResult instance_result = vkCreateInstance(&instance_info, nullptr, &instance);
       !vulkan_succeeded(instance_result)) {
-    fail(
-      map_allocation_status(instance_result), SCANNER_DIAGNOSTIC_GPU_VULKAN_INSTANCE_FAILED, instance_result);
+    fail(map_initialization_status(instance_result),
+         SCANNER_DIAGNOSTIC_GPU_VULKAN_INSTANCE_FAILED,
+         instance_result);
     return false;
   }
 
@@ -421,7 +437,7 @@ BufferAllocation::~BufferAllocation() noexcept {
     if (const VkResult messenger_result =
           create_messenger(instance, &messenger_info, nullptr, &debug_messenger);
         !vulkan_succeeded(messenger_result)) {
-      fail(map_allocation_status(messenger_result),
+      fail(map_initialization_status(messenger_result),
            SCANNER_DIAGNOSTIC_GPU_VULKAN_INSTANCE_FAILED,
            messenger_result);
       return false;
@@ -431,7 +447,7 @@ BufferAllocation::~BufferAllocation() noexcept {
   std::uint32_t physical_count = 0;
   VkResult enumerate_result = vkEnumeratePhysicalDevices(instance, &physical_count, nullptr);
   if (!vulkan_succeeded(enumerate_result)) {
-    fail(map_allocation_status(enumerate_result),
+    fail(map_initialization_status(enumerate_result),
          SCANNER_DIAGNOSTIC_GPU_VULKAN_DEVICE_UNAVAILABLE,
          enumerate_result);
     return false;
@@ -445,7 +461,7 @@ BufferAllocation::~BufferAllocation() noexcept {
   std::vector<VkPhysicalDevice> physical_devices(physical_count);
   enumerate_result = vkEnumeratePhysicalDevices(instance, &physical_count, physical_devices.data());
   if (!vulkan_succeeded(enumerate_result) && enumerate_result != VK_INCOMPLETE) {
-    fail(map_allocation_status(enumerate_result),
+    fail(map_initialization_status(enumerate_result),
          SCANNER_DIAGNOSTIC_GPU_VULKAN_DEVICE_UNAVAILABLE,
          enumerate_result);
     return false;
@@ -578,8 +594,9 @@ BufferAllocation::~BufferAllocation() noexcept {
   device_info.pQueueCreateInfos = &queue_info;
   if (const VkResult device_result = vkCreateDevice(physical_device, &device_info, nullptr, &device);
       !vulkan_succeeded(device_result)) {
-    fail(
-      map_allocation_status(device_result), SCANNER_DIAGNOSTIC_GPU_VULKAN_DEVICE_UNAVAILABLE, device_result);
+    fail(map_initialization_status(device_result),
+         SCANNER_DIAGNOSTIC_GPU_VULKAN_DEVICE_UNAVAILABLE,
+         device_result);
     return false;
   }
   vkGetDeviceQueue(device, queue_family_index, 0, &queue);
@@ -638,8 +655,7 @@ BufferAllocation::~BufferAllocation() noexcept {
     const VkResult layout_result =
       vkCreateDescriptorSetLayout(device, &layout_info, nullptr, &descriptor_set_layouts.at(storage_count));
     if (!vulkan_succeeded(layout_result)) {
-      fail(
-        map_allocation_status(layout_result), SCANNER_DIAGNOSTIC_GPU_VULKAN_PIPELINE_FAILED, layout_result);
+      fail(map_operation_status(layout_result), SCANNER_DIAGNOSTIC_GPU_VULKAN_PIPELINE_FAILED, layout_result);
       return false;
     }
     VkPipelineLayoutCreateInfo pipeline_layout_info{};
@@ -649,7 +665,7 @@ BufferAllocation::~BufferAllocation() noexcept {
     const VkResult pipeline_layout_result =
       vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr, &pipeline_layouts.at(storage_count));
     if (!vulkan_succeeded(pipeline_layout_result)) {
-      fail(map_allocation_status(pipeline_layout_result),
+      fail(map_operation_status(pipeline_layout_result),
            SCANNER_DIAGNOSTIC_GPU_VULKAN_PIPELINE_FAILED,
            pipeline_layout_result);
       return false;
@@ -680,8 +696,7 @@ BufferAllocation::~BufferAllocation() noexcept {
     VkShaderModule module = VK_NULL_HANDLE;
     if (const VkResult module_result = vkCreateShaderModule(device, &module_info, nullptr, &module);
         !vulkan_succeeded(module_result)) {
-      fail(
-        map_allocation_status(module_result), SCANNER_DIAGNOSTIC_GPU_VULKAN_PIPELINE_FAILED, module_result);
+      fail(map_operation_status(module_result), SCANNER_DIAGNOSTIC_GPU_VULKAN_PIPELINE_FAILED, module_result);
       return false;
     }
     const VkComputePipelineCreateInfo pipeline_info{
@@ -706,7 +721,7 @@ BufferAllocation::~BufferAllocation() noexcept {
       vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipelines.at(index));
     vkDestroyShaderModule(device, module, nullptr);
     if (!vulkan_succeeded(pipeline_result)) {
-      fail(map_allocation_status(pipeline_result),
+      fail(map_operation_status(pipeline_result),
            SCANNER_DIAGNOSTIC_GPU_VULKAN_PIPELINE_FAILED,
            pipeline_result);
       return false;
@@ -789,7 +804,7 @@ struct BufferAllocationRequest {
   VkResult result = vkCreateBuffer(context->device, &buffer_info, nullptr, &allocation->buffer);
   if (!vulkan_succeeded(result)) {
     return std::unexpected(
-      make_vulkan_error(map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
+      make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
   }
 
   VkMemoryRequirements requirements{};
@@ -813,17 +828,17 @@ struct BufferAllocationRequest {
   result = vkAllocateMemory(context->device, &memory_info, nullptr, &allocation->memory);
   if (!vulkan_succeeded(result)) {
     return std::unexpected(
-      make_vulkan_error(map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
+      make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
   }
   result = vkBindBufferMemory(context->device, allocation->buffer, allocation->memory, 0);
   if (!vulkan_succeeded(result)) {
     return std::unexpected(
-      make_vulkan_error(map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
+      make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
   }
   result = vkMapMemory(context->device, allocation->memory, 0, requirements.size, 0, &allocation->mapped);
   if (!vulkan_succeeded(result)) {
     return std::unexpected(
-      make_vulkan_error(map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
+      make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
   }
   allocation->allocation_size = requirements.size;
   allocation->coherent = (static_cast<std::uint32_t>(memory_type_property_flags(*context, *memory_type)) &
@@ -844,7 +859,7 @@ struct BufferAllocationRequest {
   if (const VkResult result = vkFlushMappedMemoryRanges(context.device, 1, &range);
       !vulkan_succeeded(result)) {
     return std::unexpected(
-      make_vulkan_error(map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
+      make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
   }
   return {};
 }
@@ -862,7 +877,7 @@ struct BufferAllocationRequest {
   if (const VkResult result = vkInvalidateMappedMemoryRanges(context.device, 1, &range);
       !vulkan_succeeded(result)) {
     return std::unexpected(
-      make_vulkan_error(map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
+      make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
   }
   return {};
 }
@@ -1046,7 +1061,7 @@ public:
     VkResult result = vkCreateCommandPool(context_->device, &command_pool_info, nullptr, &command_pool_);
     if (!vulkan_succeeded(result)) {
       return std::unexpected(make_vulkan_error(
-        map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result));
+        map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result));
     }
 
     VkCommandBufferAllocateInfo command_buffer_info{};
@@ -1057,7 +1072,7 @@ public:
     result = vkAllocateCommandBuffers(context_->device, &command_buffer_info, &command_buffer_);
     if (!vulkan_succeeded(result)) {
       return std::unexpected(make_vulkan_error(
-        map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result));
+        map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result));
     }
 
     VkFenceCreateInfo fence_info{};
@@ -1065,7 +1080,7 @@ public:
     result = vkCreateFence(context_->device, &fence_info, nullptr, &fence_);
     if (!vulkan_succeeded(result)) {
       return std::unexpected(make_vulkan_error(
-        map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result));
+        map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result));
     }
 
     constexpr std::array<VkDescriptorPoolSize, 2> pool_sizes{
@@ -1087,8 +1102,8 @@ public:
     descriptor_pool_info.pPoolSizes = pool_sizes.data();
     result = vkCreateDescriptorPool(context_->device, &descriptor_pool_info, nullptr, &descriptor_pool_);
     if (!vulkan_succeeded(result)) {
-      return std::unexpected(make_vulkan_error(
-        map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
+      return std::unexpected(
+        make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED, result));
     }
 
     auto arena = create_buffer_allocation(context_,
@@ -1263,7 +1278,7 @@ public:
         }
         continue;
       }
-      return std::unexpected(make_vulkan_error(map_allocation_status(descriptor_result),
+      return std::unexpected(make_vulkan_error(map_operation_status(descriptor_result),
                                                SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED,
                                                descriptor_result));
     }
@@ -1352,15 +1367,15 @@ public:
     VkResult result = vkEndCommandBuffer(command_buffer_);
     if (!vulkan_succeeded(result)) {
       recording_ = false;
-      failure_ = make_vulkan_error(
-        map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
+      failure_ =
+        make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
       return std::unexpected(*failure_);
     }
     result = vkResetFences(context_->device, 1, &fence_);
     if (!vulkan_succeeded(result)) {
       recording_ = false;
-      failure_ = make_vulkan_error(
-        map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
+      failure_ =
+        make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
       return std::unexpected(*failure_);
     }
     VkSubmitInfo submit_info{};
@@ -1377,8 +1392,8 @@ public:
     }
     recording_ = false;
     if (!vulkan_succeeded(result)) {
-      failure_ = make_vulkan_error(
-        map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
+      failure_ =
+        make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
       return std::unexpected(*failure_);
     }
     buffer_pool_->end_batch();
@@ -1387,7 +1402,7 @@ public:
     if (const VkResult reset_result = vkResetDescriptorPool(context_->device, descriptor_pool_, 0);
         !vulkan_succeeded(reset_result)) {
       failure_ = make_vulkan_error(
-        map_allocation_status(reset_result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, reset_result);
+        map_operation_status(reset_result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, reset_result);
       return std::unexpected(*failure_);
     }
     return {};
@@ -1407,8 +1422,8 @@ private:
     }
     VkResult result = vkResetCommandBuffer(command_buffer_, 0);
     if (!vulkan_succeeded(result)) {
-      failure_ = make_vulkan_error(
-        map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
+      failure_ =
+        make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
       return false;
     }
     VkCommandBufferBeginInfo begin_info{};
@@ -1416,8 +1431,8 @@ private:
     begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     result = vkBeginCommandBuffer(command_buffer_, &begin_info);
     if (!vulkan_succeeded(result)) {
-      failure_ = make_vulkan_error(
-        map_allocation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
+      failure_ =
+        make_vulkan_error(map_operation_status(result), SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED, result);
       return false;
     }
     recording_ = true;
