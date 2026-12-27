@@ -701,7 +701,7 @@ auto validate_arguments(const std::vector<std::string>& args,
 [[nodiscard]] auto format_core_error_text(const core::Error& error) -> std::string {
   std::string detail;
   std::visit(
-    [&detail, &error]<typename Payload>(const Payload& payload) -> auto {
+    [&detail]<typename Payload>(const Payload& payload) -> auto {
       using Value = std::decay_t<Payload>;
       if constexpr (std::is_same_v<Value, core::PathPayload>) {
         detail = std::format(": {}", payload.value);
@@ -757,13 +757,7 @@ auto validate_arguments(const std::vector<std::string>& args,
                               payload.last_error_code);
         detail += ')';
       } else if constexpr (std::is_same_v<Value, core::PlatformErrorPayload>) {
-        bool vulkan_diagnostic = false;
-#if SCANNER_GPU_SUPPORTS_VULKAN
-        vulkan_diagnostic = error.id >= SCANNER_DIAGNOSTIC_GPU_VULKAN_UNAVAILABLE &&
-                            error.id <= SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED;
-#endif
-        detail = vulkan_diagnostic ? std::format(" (Vulkan result {})", payload.code)
-                                   : std::format(" (platform error {})", payload.code);
+        detail = std::format(" (platform error {})", payload.code);
       } else if constexpr (std::is_same_v<Value, core::AllowedValuesPayload>) {
         std::string allowed = "{";
         bool first = true;
