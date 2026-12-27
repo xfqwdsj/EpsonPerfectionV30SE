@@ -1,6 +1,10 @@
 #ifndef SCANNER_TRANSPORT_REGISTRY_C_API_H
 #define SCANNER_TRANSPORT_REGISTRY_C_API_H
 
+/*
+ * Public C ABI header. C consumers require C23 or later; C++ consumers require C++23 or later.
+ */
+
 #include "scanner/scanner_c_api.h"
 
 #ifdef __cplusplus

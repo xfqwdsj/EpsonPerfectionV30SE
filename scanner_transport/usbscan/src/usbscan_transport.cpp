@@ -1061,7 +1061,7 @@ template <typename Fn> [[nodiscard]] auto guarded_usbscan_c_api(Fn&& fn) noexcep
 
 } // namespace
 
-extern "C" auto scanner_usbscan_install_transport_backend(void) -> int {
+extern "C" auto scanner_usbscan_install_transport_backend() -> int {
   const auto result = guarded_usbscan_c_api([] -> scanner_result {
     scanner::core::register_transport_factory(SCANNER_TRANSPORT_BACKEND_USBSCAN,
                                               [] -> std::shared_ptr<scanner::core::Transport> {

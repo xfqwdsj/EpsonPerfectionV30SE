@@ -1,11 +1,14 @@
 #ifndef SCANNER_TRANSPORT_USBSCAN_C_API_H
 #define SCANNER_TRANSPORT_USBSCAN_C_API_H
 
+/*
+ * Public C ABI header. C consumers require C23 or later; C++ consumers require C++23 or later.
+ */
+
 #include "scanner/scanner_diagnostics.h"
 
 // Fixed C ABI buffer capacity.
-// NOLINTNEXTLINE(cppcoreguidelines-macro-to-enum,modernize-macro-to-enum,cppcoreguidelines-macro-usage)
-#define SCANNER_USBSCAN_STRING_CAPACITY 64U
+static constexpr uint32_t SCANNER_USBSCAN_STRING_CAPACITY = 64U;
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,7 +42,7 @@ typedef struct scanner_usbscan_device_info {
  * @return SCANNER_STATUS_OK (0) on success, SCANNER_STATUS_OUT_OF_MEMORY on allocation failure,
  * SCANNER_STATUS_INTERNAL on other C++ exceptions.
  */
-int scanner_usbscan_install_transport_backend(void);
+int scanner_usbscan_install_transport_backend();
 
 /**
  * @brief Enumerates visible usbscan still-image devices matching the requested VID/PID.

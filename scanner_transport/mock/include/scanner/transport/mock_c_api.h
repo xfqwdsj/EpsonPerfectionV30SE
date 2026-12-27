@@ -1,6 +1,10 @@
 #ifndef SCANNER_TRANSPORT_MOCK_C_API_H
 #define SCANNER_TRANSPORT_MOCK_C_API_H
 
+/*
+ * Public C ABI header. C consumers require C23 or later; C++ consumers require C++23 or later.
+ */
+
 #ifdef __cplusplus
 extern "C" {
 // NOLINTBEGIN(modernize-use-trailing-return-type) -- exported C ABI declarations must stay valid C.

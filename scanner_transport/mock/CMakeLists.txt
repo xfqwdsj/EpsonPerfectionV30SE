@@ -14,7 +14,7 @@ target_link_libraries(scanner_transport_mock
     PUBLIC scanner_core Threads::Threads
     PRIVATE scanner_warnings
 )
-target_compile_features(scanner_transport_mock PUBLIC cxx_std_23)
+target_compile_features(scanner_transport_mock PUBLIC c_std_23 cxx_std_23)
 set_target_properties(scanner_transport_mock PROPERTIES
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON

@@ -602,7 +602,7 @@ template <typename Fn> [[nodiscard]] auto guarded_libusb_c_api(Fn&& fn) noexcept
 
 } // namespace
 
-extern "C" auto scanner_libusb_install_transport_backend(void) -> int {
+extern "C" auto scanner_libusb_install_transport_backend() -> int {
   const auto result = guarded_libusb_c_api([] -> scanner_result {
     scanner::core::register_transport_factory(SCANNER_TRANSPORT_BACKEND_LIBUSB,
                                               [] -> std::shared_ptr<scanner::core::Transport> {

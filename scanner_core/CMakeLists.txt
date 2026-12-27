@@ -22,7 +22,7 @@ target_link_libraries(scanner_core
     PUBLIC Threads::Threads scanner_image scanner_image_gpu
 )
 target_link_libraries(scanner_core PRIVATE scanner_warnings)
-target_compile_features(scanner_core PUBLIC cxx_std_23)
+target_compile_features(scanner_core PUBLIC c_std_23 cxx_std_23)
 set_target_properties(scanner_core PROPERTIES
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON

@@ -1,11 +1,14 @@
 #ifndef SCANNER_TRANSPORT_LIBUSB_C_API_H
 #define SCANNER_TRANSPORT_LIBUSB_C_API_H
 
+/*
+ * Public C ABI header. C consumers require C23 or later; C++ consumers require C++23 or later.
+ */
+
 #include "scanner/scanner_diagnostics.h"
 
 // Fixed C ABI buffer capacity.
-// NOLINTNEXTLINE(cppcoreguidelines-macro-to-enum,modernize-macro-to-enum,cppcoreguidelines-macro-usage)
-#define SCANNER_LIBUSB_STRING_CAPACITY 64U
+static constexpr uint32_t SCANNER_LIBUSB_STRING_CAPACITY = 64U;
 
 #ifdef __cplusplus
 extern "C" {

@@ -17,7 +17,7 @@ target_link_libraries(scanner_transport_usbscan
     PRIVATE scanner_warnings setupapi
 )
 target_compile_definitions(scanner_transport_usbscan PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_features(scanner_transport_usbscan PUBLIC cxx_std_23)
+target_compile_features(scanner_transport_usbscan PUBLIC c_std_23 cxx_std_23)
 set_target_properties(scanner_transport_usbscan PROPERTIES
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON

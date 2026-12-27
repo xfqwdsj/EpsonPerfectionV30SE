@@ -1,3 +1,11 @@
+set(SCANNER_PUBLIC_C_API_INCLUDE_DIRS
+    ${CMAKE_SOURCE_DIR}/scanner_core/include
+    ${CMAKE_SOURCE_DIR}/scanner_transport/libusb/include
+    ${CMAKE_SOURCE_DIR}/scanner_transport/mock/include
+    ${CMAKE_SOURCE_DIR}/scanner_transport/registry/include
+    ${CMAKE_SOURCE_DIR}/scanner_transport/usbscan/include
+)
+
 add_executable(scanner_tests
     src/header_c23.c
     src/test_main.cpp
@@ -29,6 +37,7 @@ target_link_libraries(scanner_tests PRIVATE
     PNG::PNG
 )
 target_include_directories(scanner_tests PRIVATE
+    ${SCANNER_PUBLIC_C_API_INCLUDE_DIRS}
     ${CMAKE_SOURCE_DIR}/scanner_core/src
     ${CMAKE_SOURCE_DIR}/scanner_cli/src
 )
@@ -48,7 +57,7 @@ if (SCANNER_BUILD_CLI)
     target_include_directories(scanner_tests PRIVATE ${CMAKE_SOURCE_DIR}/scanner_cli/include)
 endif()
 target_link_libraries(scanner_tests PRIVATE scanner_warnings)
-target_compile_features(scanner_tests PRIVATE cxx_std_23)
+target_compile_features(scanner_tests PRIVATE c_std_23 cxx_std_23)
 add_test(NAME scanner_tests COMMAND scanner_tests)
 
 if (SCANNER_TARGET_MACOS)
@@ -137,20 +146,41 @@ target_link_libraries(scanner_transport_exception_tests PRIVATE
 target_compile_features(scanner_transport_exception_tests PRIVATE cxx_std_23)
 add_test(NAME scanner_transport_exception_tests COMMAND scanner_transport_exception_tests)
 
-if (SCANNER_TRANSPORT_SUPPORTS_LIBUSB)
-    add_library(scanner_libusb_header_c23_test OBJECT src/libusb_header_c23.c)
-    target_include_directories(scanner_libusb_header_c23_test PRIVATE
-        ${CMAKE_SOURCE_DIR}/scanner_core/include
-        ${CMAKE_SOURCE_DIR}/scanner_transport/libusb/include
-    )
-    target_link_libraries(scanner_libusb_header_c23_test PRIVATE scanner_warnings)
-    target_compile_features(scanner_libusb_header_c23_test PRIVATE c_std_23)
+set(SCANNER_PUBLIC_HEADER_C23_TEST_SOURCES
+    src/headers/scanner_c_api_c23.c
+    src/headers/scanner_diagnostics_c23.c
+    src/headers/scanner_gpu_support_c23.c
+    src/headers/scanner_transport_support_c23.c
+    src/headers/libusb_c_api_c23.c
+    src/headers/mock_c_api_c23.c
+    src/headers/registry_c_api_c23.c
+    src/headers/usbscan_c_api_c23.c
+)
+set(SCANNER_PUBLIC_HEADER_CPP23_TEST_SOURCES
+    src/headers/scanner_c_api_cpp23.cpp
+    src/headers/scanner_diagnostics_cpp23.cpp
+    src/headers/scanner_gpu_support_cpp23.cpp
+    src/headers/scanner_transport_support_cpp23.cpp
+    src/headers/libusb_c_api_cpp23.cpp
+    src/headers/mock_c_api_cpp23.cpp
+    src/headers/registry_c_api_cpp23.cpp
+    src/headers/usbscan_c_api_cpp23.cpp
+)
 
-    add_library(scanner_libusb_header_cpp23_test OBJECT src/libusb_header_cpp23.cpp)
-    target_include_directories(scanner_libusb_header_cpp23_test PRIVATE
-        ${CMAKE_SOURCE_DIR}/scanner_core/include
-        ${CMAKE_SOURCE_DIR}/scanner_transport/libusb/include
+add_library(scanner_public_headers_c23_test OBJECT ${SCANNER_PUBLIC_HEADER_C23_TEST_SOURCES})
+add_library(scanner_public_headers_cpp23_test OBJECT ${SCANNER_PUBLIC_HEADER_CPP23_TEST_SOURCES})
+foreach(header_test_target IN ITEMS scanner_public_headers_c23_test scanner_public_headers_cpp23_test)
+    target_include_directories(${header_test_target} PRIVATE
+        ${SCANNER_PUBLIC_C_API_INCLUDE_DIRS}
     )
-    target_link_libraries(scanner_libusb_header_cpp23_test PRIVATE scanner_warnings)
-    target_compile_features(scanner_libusb_header_cpp23_test PRIVATE cxx_std_23)
-endif()
+    target_link_libraries(${header_test_target} PRIVATE scanner_warnings)
+endforeach()
+target_compile_features(scanner_public_headers_c23_test PRIVATE c_std_23)
+target_compile_features(scanner_public_headers_cpp23_test PRIVATE cxx_std_23)
+
+add_library(scanner_header_contract_cpp23_test OBJECT src/header_cpp23.cpp)
+target_include_directories(scanner_header_contract_cpp23_test PRIVATE
+    ${SCANNER_PUBLIC_C_API_INCLUDE_DIRS}
+)
+target_link_libraries(scanner_header_contract_cpp23_test PRIVATE scanner_warnings)
+target_compile_features(scanner_header_contract_cpp23_test PRIVATE cxx_std_23)

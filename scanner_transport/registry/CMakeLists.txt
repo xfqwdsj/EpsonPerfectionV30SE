@@ -24,7 +24,7 @@ if (SCANNER_HAVE_USBSCAN)
 endif()
 scanner_apply_transport_build_definitions(scanner_transport_registry)
 
-target_compile_features(scanner_transport_registry PUBLIC cxx_std_23)
+target_compile_features(scanner_transport_registry PUBLIC c_std_23 cxx_std_23)
 set_target_properties(scanner_transport_registry PROPERTIES
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON
