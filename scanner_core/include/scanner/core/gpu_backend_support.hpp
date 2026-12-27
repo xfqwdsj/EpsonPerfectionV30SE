@@ -49,12 +49,12 @@ inline constexpr auto kSupportedProcessingBackendIds =
 /** @brief Maps a stable backend ID to its compact ordinal in the target support set. */
 [[nodiscard]] constexpr auto supported_processing_backend_index_by_id(const std::uint32_t backend_id) noexcept
   -> std::optional<std::size_t> {
-  for (std::size_t index = 0; index < kSupportedProcessingBackends.size(); ++index) {
-    const auto candidate =
-      static_cast<std::uint32_t>(std::to_underlying(kSupportedProcessingBackends.at(index)));
-    if (candidate == backend_id) {
+  std::size_t index = 0;
+  for (const auto backend : kSupportedProcessingBackends) {
+    if (static_cast<std::uint32_t>(std::to_underlying(backend)) == backend_id) {
       return index;
     }
+    ++index;
   }
   return std::nullopt;
 }
@@ -68,11 +68,12 @@ inline constexpr auto kSupportedProcessingBackendIds =
 /** @brief Resolves a supported stable ID to its typed backend value. */
 [[nodiscard]] constexpr auto supported_processing_backend_from_id(const std::uint32_t backend_id) noexcept
   -> std::optional<ProcessingBackend> {
-  const auto index = supported_processing_backend_index_by_id(backend_id);
-  if (!index) {
-    return std::nullopt;
+  for (const auto backend : kSupportedProcessingBackends) {
+    if (static_cast<std::uint32_t>(std::to_underlying(backend)) == backend_id) {
+      return backend;
+    }
   }
-  return kSupportedProcessingBackends.at(*index);
+  return std::nullopt;
 }
 
 /** @brief Checks a raw stable backend ID against the target platform support set. */

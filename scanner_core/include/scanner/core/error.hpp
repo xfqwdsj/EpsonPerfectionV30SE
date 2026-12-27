@@ -9,7 +9,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -131,52 +130,6 @@ struct Error {
 
 /** @brief Unified expected result type used by all core operations. */
 template <typename T> using Result = std::expected<T, Error>;
-
-/**
- * @brief Returns the payload kind corresponding to a diagnostic payload variant.
- * @param payload Diagnostic payload.
- * @return Matching C ABI payload kind.
- */
-[[nodiscard]] inline auto diagnostic_payload_kind(const DiagnosticPayload& payload) noexcept
-  -> scanner_diagnostic_payload_kind {
-  return std::visit(
-    []<typename Payload>(const Payload&) noexcept -> scanner_diagnostic_payload_kind {
-      using Value = std::decay_t<Payload>;
-      if constexpr (std::is_same_v<Value, std::monostate>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_NONE;
-      } else if constexpr (std::is_same_v<Value, PathPayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_PATH;
-      } else if constexpr (std::is_same_v<Value, SizePayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_SIZE;
-#if SCANNER_TRANSPORT_SUPPORTS_LIBUSB
-      } else if constexpr (std::is_same_v<Value, LibusbPayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_LIBUSB;
-#endif
-      } else if constexpr (std::is_same_v<Value, UsbTransferPayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_USB_TRANSFER;
-      } else if constexpr (std::is_same_v<Value, RangePayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_RANGE;
-      } else if constexpr (std::is_same_v<Value, ImagePayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_IMAGE;
-      } else if constexpr (std::is_same_v<Value, ScanGeometryPayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_SCAN_GEOMETRY;
-      } else if constexpr (std::is_same_v<Value, ProtocolPayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_PROTOCOL;
-      } else if constexpr (std::is_same_v<Value, RowsPayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_ROWS;
-      } else if constexpr (std::is_same_v<Value, UsbDevicePayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_USB_DEVICE;
-      } else if constexpr (std::is_same_v<Value, PlatformErrorPayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_PLATFORM;
-      } else if constexpr (std::is_same_v<Value, AllowedValuesPayload>) {
-        return SCANNER_DIAGNOSTIC_PAYLOAD_ALLOWED_VALUES;
-      } else {
-        static_assert(!std::is_same_v<Value, Value>, "unhandled DiagnosticPayload alternative");
-        return SCANNER_DIAGNOSTIC_PAYLOAD_NONE;
-      }
-    },
-    payload);
-}
 
 /**
  * @brief Constructs an error without a typed payload.
