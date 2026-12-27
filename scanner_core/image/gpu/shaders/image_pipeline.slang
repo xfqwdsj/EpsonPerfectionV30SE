@@ -1,6 +1,5 @@
-// Shared platform-neutral post-processing kernels. The Metal backend compiles
-// this file at build time; future Vulkan/D3D12 backends can consume the same
-// entry points through Slang.
+// Shared platform-neutral post-processing kernels. Metal and Vulkan compile this
+// file at build time and consume the same entry points through Slang.
 
 struct LutParams
 {
@@ -388,6 +387,16 @@ uint median_of_window_u32(inout uint values[9], uint count)
     return values[count / 2u];
 }
 
+[ForceInline]
+uint dispatch_index(uint3 tid)
+{
+    // Metal submits a one-dimensional grid (tid.y == tid.z == 0). Vulkan tiles the
+    // linear invocation space across x/y/z when a large image would exceed the
+    // device's per-axis workgroup count limit. The layer size is 256 workgroups of
+    // 64x1x1, or 16384 * 256 = 4194304 invocations.
+    return tid.x + tid.y * 16384u + tid.z * 4194304u;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void apply_lut_8(
@@ -397,7 +406,7 @@ void apply_lut_8(
     StructuredBuffer<uint8_t> lut,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint base = pixel * params.channels;
     for (uint c = 0; c < params.channels; ++c)
@@ -416,7 +425,7 @@ void apply_lut_16(
     StructuredBuffer<uint16_t> lut,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint base = pixel * params.channels;
     for (uint c = 0; c < params.channels; ++c)
@@ -434,7 +443,7 @@ void background_tiles_8(
     RWStructuredBuffer<float> tile_map,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint tile = tid.x;
+    uint tile = dispatch_index(tid);
     uint tile_count = params.tile_columns * params.tile_rows;
     if (tile >= tile_count) return;
     uint tx = tile % params.tile_columns;
@@ -510,7 +519,7 @@ void background_tiles_16(
     RWStructuredBuffer<float> tile_map,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint tile = tid.x;
+    uint tile = dispatch_index(tid);
     uint tile_count = params.tile_columns * params.tile_rows;
     if (tile >= tile_count) return;
     uint tx = tile % params.tile_columns;
@@ -586,7 +595,7 @@ void background_reference(
     RWStructuredBuffer<float> reference,
     uint3 tid : SV_DispatchThreadID)
 {
-    if (tid.x != 0u) return;
+    if (dispatch_index(tid) != 0u) return;
     float total_weight = 0.0;
     float weighted_luma = 0.0;
     for (uint i = 0u; i < params.tile_count; ++i)
@@ -635,7 +644,7 @@ void background_smooth(
     uint3 tid : SV_DispatchThreadID)
 {
     uint tile_count = params.tile_columns * params.tile_rows;
-    uint tile = tid.x;
+    uint tile = dispatch_index(tid);
     if (tile >= tile_count) return;
     uint tx = tile % params.tile_columns;
     uint ty = tile / params.tile_columns;
@@ -720,7 +729,7 @@ void background_refine(
     uint3 tid : SV_DispatchThreadID)
 {
     uint tile_count = params.tile_columns * params.tile_rows;
-    uint tile = tid.x;
+    uint tile = dispatch_index(tid);
     if (tile >= tile_count) return;
     uint tx = tile % params.tile_columns;
     uint ty = tile / params.tile_columns;
@@ -800,7 +809,7 @@ void background_seed_8(
     RWStructuredBuffer<uint8_t> seeds,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -829,7 +838,7 @@ void background_seed_8(
         float value = clamp(float(src[base + c]) * (1.0 / 255.0) * gain, 0.0, 1.0);
         minimum = min(minimum, value);
     }
-    seeds[pixel] = 1.0 - minimum > params.seed_threshold ? 1u : 0u;
+    seeds[pixel] = 1.0 - minimum > params.seed_threshold ? uint8_t(1) : uint8_t(0);
 }
 
 [shader("compute")]
@@ -841,7 +850,7 @@ void background_seed_16(
     RWStructuredBuffer<uint8_t> seeds,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -870,7 +879,7 @@ void background_seed_16(
         float value = clamp(float(src[base + c]) * (1.0 / 65535.0) * gain, 0.0, 1.0);
         minimum = min(minimum, value);
     }
-    seeds[pixel] = 1.0 - minimum > params.seed_threshold ? 1u : 0u;
+    seeds[pixel] = 1.0 - minimum > params.seed_threshold ? uint8_t(1) : uint8_t(0);
 }
 
 [shader("compute")]
@@ -883,7 +892,7 @@ void background_apply_8(
     StructuredBuffer<uint8_t> seeds,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -955,7 +964,7 @@ void background_apply_16(
     StructuredBuffer<uint8_t> seeds,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1027,7 +1036,7 @@ void apply_shading_8(
     StructuredBuffer<float> gain,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint column_base = x * params.channels;
@@ -1053,7 +1062,7 @@ void apply_shading_16(
     StructuredBuffer<float> gain,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint column_base = x * params.channels;
@@ -1076,7 +1085,7 @@ void crop_copy_8(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.dst_width * params.dst_height) return;
     uint x = pixel % params.dst_width;
     uint y = pixel / params.dst_width;
@@ -1097,7 +1106,7 @@ void crop_copy_16(
     RWStructuredBuffer<uint16_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.dst_width * params.dst_height) return;
     uint x = pixel % params.dst_width;
     uint y = pixel / params.dst_width;
@@ -1118,7 +1127,7 @@ void resize_8(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.output_width * params.output_height) return;
     uint x = pixel % params.output_width;
     uint y = pixel / params.output_width;
@@ -1183,7 +1192,7 @@ void resize_16(
     RWStructuredBuffer<uint16_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.output_width * params.output_height) return;
     uint x = pixel % params.output_width;
     uint y = pixel / params.output_width;
@@ -1248,7 +1257,7 @@ void color_matrix_8(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint base = pixel * 3u;
     float r = unit_from_u8(src[base]);
@@ -1267,7 +1276,7 @@ void color_matrix_16(
     RWStructuredBuffer<uint16_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint base = pixel * 3u;
     float r = unit_from_u16(src[base]);
@@ -1286,7 +1295,7 @@ void color_adjustments_8(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint base = pixel * params.channels;
     if (params.channels == 3u)
@@ -1327,7 +1336,7 @@ void color_adjustments_16(
     RWStructuredBuffer<uint16_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint base = pixel * params.channels;
     if (params.channels == 3u)
@@ -1368,7 +1377,7 @@ void sample_8(
     RWStructuredBuffer<uint4> samples,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint sample_index = tid.x;
+    uint sample_index = dispatch_index(tid);
     uint pixel = sample_index * params.step;
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
@@ -1392,7 +1401,7 @@ void sample_16(
     RWStructuredBuffer<uint4> samples,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint sample_index = tid.x;
+    uint sample_index = dispatch_index(tid);
     uint pixel = sample_index * params.step;
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
@@ -1416,7 +1425,7 @@ void descreen_8(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1472,7 +1481,7 @@ void descreen_16(
     RWStructuredBuffer<uint16_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1540,7 +1549,7 @@ void grain_8(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1593,7 +1602,7 @@ void grain_16(
     RWStructuredBuffer<uint16_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1646,7 +1655,7 @@ void dust_8(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1708,7 +1717,7 @@ void dust_16(
     RWStructuredBuffer<uint16_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1771,7 +1780,7 @@ void unsharp_horizontal_8(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1798,7 +1807,7 @@ void unsharp_horizontal_16(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1826,7 +1835,7 @@ void unsharp_vertical_8(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1855,7 +1864,7 @@ void unsharp_vertical_16(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1883,7 +1892,7 @@ void unsharp_horizontal_k7_8(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1910,7 +1919,7 @@ void unsharp_horizontal_k7_16(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1937,7 +1946,7 @@ void unsharp_horizontal_k9_8(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1964,7 +1973,7 @@ void unsharp_horizontal_k9_16(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -1992,7 +2001,7 @@ void unsharp_vertical_k7_8(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -2021,7 +2030,7 @@ void unsharp_vertical_k7_16(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -2050,7 +2059,7 @@ void unsharp_vertical_k9_8(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -2079,7 +2088,7 @@ void unsharp_vertical_k9_16(
     StructuredBuffer<float> kernel,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint x = pixel % params.width;
     uint y = pixel / params.width;
@@ -2106,7 +2115,7 @@ void grayscale_8(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint base = pixel * 3u;
     uint r = uint(src[base]);
@@ -2123,7 +2132,7 @@ void grayscale_16(
     RWStructuredBuffer<uint16_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint pixel = tid.x;
+    uint pixel = dispatch_index(tid);
     if (pixel >= params.width * params.height) return;
     uint base = pixel * 3u;
     uint r = uint(src[base]);
@@ -2140,7 +2149,7 @@ void binary_ordered_8(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint byte_index = tid.x;
+    uint byte_index = dispatch_index(tid);
     if (byte_index >= params.bytes_per_row * params.height) return;
     uint y = byte_index / params.bytes_per_row;
     uint byte_x = byte_index % params.bytes_per_row;
@@ -2169,7 +2178,7 @@ void binary_ordered_16(
     RWStructuredBuffer<uint8_t> dst,
     uint3 tid : SV_DispatchThreadID)
 {
-    uint byte_index = tid.x;
+    uint byte_index = dispatch_index(tid);
     if (byte_index >= params.bytes_per_row * params.height) return;
     uint y = byte_index / params.bytes_per_row;
     uint byte_x = byte_index % params.bytes_per_row;

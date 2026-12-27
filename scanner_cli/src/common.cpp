@@ -16,6 +16,7 @@
 #include "scanner/core/v30se_driver.hpp"
 #include "scanner/scanner_c_api.h"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_gpu_support.h"
 #include "scanner/scanner_transport_support.h"
 
 #include <algorithm>
@@ -256,6 +257,18 @@ auto validate_arguments(const std::vector<std::string>& args,
   return "unknown";
 }
 
+[[nodiscard]] constexpr auto processing_backend_choices() noexcept -> std::string_view {
+#if SCANNER_GPU_SUPPORTS_METAL && SCANNER_GPU_SUPPORTS_VULKAN
+  return "auto, cpu, metal, or vulkan";
+#elif SCANNER_GPU_SUPPORTS_VULKAN
+  return "auto, cpu, or vulkan";
+#elif SCANNER_GPU_SUPPORTS_METAL
+  return "auto, cpu, or metal";
+#else
+  return "auto or cpu";
+#endif
+}
+
 [[nodiscard]] auto diagnostic_message(const scanner_diagnostic_id id) noexcept -> std::string_view {
   switch (id) {
   case SCANNER_DIAGNOSTIC_NONE:
@@ -454,12 +467,32 @@ auto validate_arguments(const std::vector<std::string>& args,
     return "GPU command encoder failed";
   case SCANNER_DIAGNOSTIC_GPU_COMMAND_BUFFER_FAILED:
     return "GPU command buffer failed";
+#if SCANNER_GPU_SUPPORTS_METAL
   case SCANNER_DIAGNOSTIC_GPU_METAL_UNAVAILABLE:
     return "Metal GPU image processing is unavailable";
   case SCANNER_DIAGNOSTIC_GPU_METAL_NOT_COMPILED:
     return "Metal GPU backend is not compiled";
+#endif
   case SCANNER_DIAGNOSTIC_GPU_BINARY_INPUT_UNSUPPORTED:
-    return "Metal GPU image processing does not accept binary input";
+    return "GPU image processing does not accept binary input";
+#if SCANNER_GPU_SUPPORTS_VULKAN
+  case SCANNER_DIAGNOSTIC_GPU_VULKAN_UNAVAILABLE:
+    return "Vulkan GPU image processing is unavailable";
+  case SCANNER_DIAGNOSTIC_GPU_VULKAN_NOT_COMPILED:
+    return "Vulkan GPU backend is not compiled";
+  case SCANNER_DIAGNOSTIC_GPU_VULKAN_INSTANCE_FAILED:
+    return "failed to create Vulkan instance";
+  case SCANNER_DIAGNOSTIC_GPU_VULKAN_DEVICE_UNAVAILABLE:
+    return "Vulkan GPU device is unavailable";
+  case SCANNER_DIAGNOSTIC_GPU_VULKAN_DEVICE_UNSUPPORTED:
+    return "Vulkan GPU device lacks required compute features or limits";
+  case SCANNER_DIAGNOSTIC_GPU_VULKAN_PIPELINE_FAILED:
+    return "failed to create Vulkan compute pipeline";
+  case SCANNER_DIAGNOSTIC_GPU_VULKAN_COMMAND_FAILED:
+    return "Vulkan GPU command submission failed";
+  case SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED:
+    return "Vulkan GPU memory operation failed";
+#endif
   case SCANNER_DIAGNOSTIC_GPU_SHADING_COORDINATES_TOO_LARGE:
     return "GPU shading coordinates exceed limits";
   case SCANNER_DIAGNOSTIC_GPU_OUTPUT_EMPTY:
@@ -609,6 +642,7 @@ auto validate_arguments(const std::vector<std::string>& args,
     return "device info output pointer must not be null";
   case SCANNER_DIAGNOSTIC_CODEC_FORMAT_INVALID:
     return "image codec format is invalid";
+#if SCANNER_GPU_SUPPORTS_METAL
   case SCANNER_DIAGNOSTIC_GPU_METAL_DEVICE_UNAVAILABLE:
     return "Metal device is unavailable";
   case SCANNER_DIAGNOSTIC_GPU_METAL_QUEUE_FAILED:
@@ -619,6 +653,7 @@ auto validate_arguments(const std::vector<std::string>& args,
     return "Metal shader function is missing";
   case SCANNER_DIAGNOSTIC_GPU_METAL_PIPELINE_CREATION_FAILED:
     return "failed to create Metal compute pipeline";
+#endif
   case SCANNER_DIAGNOSTIC_SHADING_MAP_UNAVAILABLE:
     return "no shading map is available; run a scan first";
   }
@@ -666,7 +701,7 @@ auto validate_arguments(const std::vector<std::string>& args,
 [[nodiscard]] auto format_core_error_text(const core::Error& error) -> std::string {
   std::string detail;
   std::visit(
-    [&detail]<typename Payload>(const Payload& payload) -> auto {
+    [&detail, &error]<typename Payload>(const Payload& payload) -> auto {
       using Value = std::decay_t<Payload>;
       if constexpr (std::is_same_v<Value, core::PathPayload>) {
         detail = std::format(": {}", payload.value);
@@ -722,7 +757,13 @@ auto validate_arguments(const std::vector<std::string>& args,
                               payload.last_error_code);
         detail += ')';
       } else if constexpr (std::is_same_v<Value, core::PlatformErrorPayload>) {
-        detail = std::format(" (platform error {})", payload.code);
+        bool vulkan_diagnostic = false;
+#if SCANNER_GPU_SUPPORTS_VULKAN
+        vulkan_diagnostic = error.id >= SCANNER_DIAGNOSTIC_GPU_VULKAN_UNAVAILABLE &&
+                            error.id <= SCANNER_DIAGNOSTIC_GPU_VULKAN_MEMORY_FAILED;
+#endif
+        detail = vulkan_diagnostic ? std::format(" (Vulkan result {})", payload.code)
+                                   : std::format(" (platform error {})", payload.code);
       } else if constexpr (std::is_same_v<Value, core::AllowedValuesPayload>) {
         std::string allowed = "{";
         bool first = true;
@@ -1151,8 +1192,14 @@ private:
     parsed.processing_backend = ProcessingBackend::automatic;
   } else if (normalized_backend == "cpu") {
     parsed.processing_backend = ProcessingBackend::cpu;
+#if SCANNER_GPU_SUPPORTS_METAL
   } else if (normalized_backend == "metal") {
     parsed.processing_backend = ProcessingBackend::metal;
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+  } else if (normalized_backend == "vulkan") {
+    parsed.processing_backend = ProcessingBackend::vulkan;
+#endif
   } else {
     return std::unexpected(
       Error{.status = SCANNER_STATUS_INVALID_ARGUMENT, .message = "invalid recipe processing.backend"});
@@ -1582,19 +1629,25 @@ auto parse_scan_arguments(const std::vector<std::string>& args,
     if (!value) {
       return std::unexpected(Error{
         .status = SCANNER_STATUS_INVALID_ARGUMENT,
-        .message = "--processing requires auto, cpu, or metal",
+        .message = std::format("--processing requires {}", processing_backend_choices()),
       });
     }
     if (const auto normalized = lower_copy(trim_copy(*value)); normalized == "auto") {
       parsed.processing_backend = ProcessingBackend::automatic;
     } else if (normalized == "cpu") {
       parsed.processing_backend = ProcessingBackend::cpu;
+#if SCANNER_GPU_SUPPORTS_METAL
     } else if (normalized == "metal") {
       parsed.processing_backend = ProcessingBackend::metal;
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+    } else if (normalized == "vulkan") {
+      parsed.processing_backend = ProcessingBackend::vulkan;
+#endif
     } else {
       return std::unexpected(Error{
         .status = SCANNER_STATUS_INVALID_ARGUMENT,
-        .message = "--processing requires auto, cpu, or metal",
+        .message = std::format("--processing requires {}", processing_backend_choices()),
       });
     }
   }
@@ -2427,7 +2480,7 @@ void print_usage(const PlatformServices& services) {
     "  --depth N                           Raw capture bit depth: 8 or 16 (default {})\n"
     "  --block-lines N                     Native scan line-block hint in 1..255 (default {})\n"
     "  --mode MODE                         Output color: rgb, gray, or binary (default {})\n"
-    "  --processing BACKEND                Post-process backend: auto, cpu, or metal (default {})\n"
+    "  --processing BACKEND                Post-process backend: {} (default {})\n"
     "  --calibration on|off                Apply captured shading lookup (default {})\n"
     "  --no-calibration                    Shortcut for --calibration off\n"
     "  --calibration-strength F            Calibration blend in [0, 1] (default {:g})\n\n",
@@ -2440,6 +2493,7 @@ void print_usage(const PlatformServices& services) {
     std::to_underlying(core::defaults::kScanDefaults.bit_depth),
     static_cast<unsigned>(core::defaults::kScanDefaults.block_lines),
     recipe_color_mode_name(core::defaults::kPostprocessDefaults.output_color_mode),
+    processing_backend_choices(),
     core::processing_backend_name(core::defaults::kProcessingBackend),
     core::defaults::kPostprocessDefaults.calibration_enabled ? "on" : "off",
     core::defaults::kPostprocessDefaults.calibration_strength);

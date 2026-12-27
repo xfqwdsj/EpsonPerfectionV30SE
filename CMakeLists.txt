@@ -13,19 +13,42 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+# Disable C++ module dependency scanning: the project defines no C++ module interface units, and
+# clang-scan-deps currently rejects clang-cl's -imsvc include form in this build.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
 include(CTest)
 
-# Target-platform transport support policy. This is a project support set, not an OS capability
-# claim, and is independent from build inclusion and default backend selection.
-set(SCANNER_TRANSPORT_SUPPORTS_MOCK ON)
-if (WIN32)
-    set(SCANNER_TRANSPORT_SUPPORTS_LIBUSB OFF)
-    set(SCANNER_TRANSPORT_SUPPORTS_USBSCAN ON)
-elseif (APPLE OR UNIX)
-    set(SCANNER_TRANSPORT_SUPPORTS_LIBUSB ON)
-    set(SCANNER_TRANSPORT_SUPPORTS_USBSCAN OFF)
+# Target-platform support policy. These variables describe the project's supported ports for the
+# target platform, not operating-system capabilities, build inclusion, or runtime availability.
+set(SCANNER_TARGET_WINDOWS OFF)
+set(SCANNER_TARGET_MACOS OFF)
+set(SCANNER_TARGET_LINUX OFF)
+if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
+    set(SCANNER_TARGET_WINDOWS ON)
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(SCANNER_TARGET_MACOS ON)
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(SCANNER_TARGET_LINUX ON)
 else()
-    message(FATAL_ERROR "Unsupported target platform for the scanner transport support policy")
+    message(FATAL_ERROR
+        "Unsupported target platform '${CMAKE_SYSTEM_NAME}': this project supports Windows, macOS, and Linux")
+endif()
+
+set(SCANNER_TRANSPORT_SUPPORTS_LIBUSB OFF)
+set(SCANNER_TRANSPORT_SUPPORTS_USBSCAN OFF)
+if (SCANNER_TARGET_WINDOWS)
+    set(SCANNER_TRANSPORT_SUPPORTS_USBSCAN ON)
+elseif (SCANNER_TARGET_MACOS OR SCANNER_TARGET_LINUX)
+    set(SCANNER_TRANSPORT_SUPPORTS_LIBUSB ON)
+endif()
+
+set(SCANNER_GPU_SUPPORTS_METAL OFF)
+set(SCANNER_GPU_SUPPORTS_VULKAN OFF)
+if (SCANNER_TARGET_MACOS)
+    set(SCANNER_GPU_SUPPORTS_METAL ON)
+elseif (SCANNER_TARGET_WINDOWS OR SCANNER_TARGET_LINUX)
+    set(SCANNER_GPU_SUPPORTS_VULKAN ON)
 endif()
 
 option(SCANNER_ENABLE_MOCK "Build the in-memory mock transport backend" ON)
@@ -33,6 +56,10 @@ option(SCANNER_ENABLE_LIBUSB "Build the libusb transport backend when supported 
        ${SCANNER_TRANSPORT_SUPPORTS_LIBUSB})
 option(SCANNER_ENABLE_USBSCAN "Build the usbscan transport backend when supported by the target"
        ${SCANNER_TRANSPORT_SUPPORTS_USBSCAN})
+option(SCANNER_ENABLE_METAL "Build the Metal GPU image-processing backend when supported by the target"
+       ${SCANNER_GPU_SUPPORTS_METAL})
+option(SCANNER_ENABLE_VULKAN "Build the Vulkan GPU image-processing backend when supported by the target"
+       ${SCANNER_GPU_SUPPORTS_VULKAN})
 
 if (SCANNER_ENABLE_LIBUSB AND NOT SCANNER_TRANSPORT_SUPPORTS_LIBUSB)
     message(FATAL_ERROR
@@ -44,12 +71,24 @@ if (SCANNER_ENABLE_USBSCAN AND NOT SCANNER_TRANSPORT_SUPPORTS_USBSCAN)
         "SCANNER_ENABLE_USBSCAN=ON violates this target's transport support policy "
         "(SCANNER_TRANSPORT_SUPPORTS_USBSCAN=OFF)")
 endif()
+if (SCANNER_ENABLE_METAL AND NOT SCANNER_GPU_SUPPORTS_METAL)
+    message(FATAL_ERROR
+        "SCANNER_ENABLE_METAL=ON violates this target's GPU support policy "
+        "(SCANNER_GPU_SUPPORTS_METAL=OFF)")
+endif()
+if (SCANNER_ENABLE_VULKAN AND NOT SCANNER_GPU_SUPPORTS_VULKAN)
+    message(FATAL_ERROR
+        "SCANNER_ENABLE_VULKAN=ON violates this target's GPU support policy "
+        "(SCANNER_GPU_SUPPORTS_VULKAN=OFF)")
+endif()
 
 # Actual implementations included in product targets by this configuration. HAVE is always a
 # subset of the target platform support set after the validation above.
 set(SCANNER_HAVE_MOCK ${SCANNER_ENABLE_MOCK})
 set(SCANNER_HAVE_LIBUSB ${SCANNER_ENABLE_LIBUSB})
 set(SCANNER_HAVE_USBSCAN ${SCANNER_ENABLE_USBSCAN})
+set(SCANNER_HAVE_METAL ${SCANNER_ENABLE_METAL})
+set(SCANNER_HAVE_VULKAN ${SCANNER_ENABLE_VULKAN})
 
 function(scanner_apply_transport_build_definitions target)
     target_compile_definitions(${target} PRIVATE
@@ -58,8 +97,15 @@ function(scanner_apply_transport_build_definitions target)
         SCANNER_HAVE_USBSCAN=$<BOOL:${SCANNER_HAVE_USBSCAN}>
     )
 endfunction()
+
+function(scanner_apply_gpu_build_definitions target)
+    target_compile_definitions(${target} PRIVATE
+        SCANNER_HAVE_METAL=$<BOOL:${SCANNER_HAVE_METAL}>
+        SCANNER_HAVE_VULKAN=$<BOOL:${SCANNER_HAVE_VULKAN}>
+    )
+endfunction()
+
 option(SCANNER_BUILD_CLI "Build the scanner CLI" ON)
-option(SCANNER_GPU_METAL "Build the Metal GPU image-processing backend" ${APPLE})
 
 find_package(Threads REQUIRED)
 
@@ -113,7 +159,7 @@ if (SCANNER_HAVE_LIBUSB)
         IMPORTED_LOCATION "${SCANNER_LIBUSB_LIBRARY}"
         INTERFACE_INCLUDE_DIRECTORIES "${SCANNER_LIBUSB_INCLUDE_DIR}"
     )
-    if (APPLE)
+    if (SCANNER_TARGET_MACOS)
         set_property(TARGET scanner_libusb APPEND PROPERTY
             INTERFACE_LINK_LIBRARIES
             "-framework IOKit"
@@ -154,7 +200,7 @@ endif()
 add_subdirectory(scanner_transport/registry)
 if (SCANNER_BUILD_CLI)
     add_subdirectory(scanner_cli)
-    if (APPLE)
+    if (SCANNER_TARGET_MACOS)
         add_subdirectory(platform/macos/cli)
     endif()
 endif()

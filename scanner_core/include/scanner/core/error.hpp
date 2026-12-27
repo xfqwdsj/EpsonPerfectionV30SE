@@ -91,7 +91,7 @@ struct UsbDevicePayload {
   std::int32_t last_error_code{0};
 };
 
-/** @brief Native platform error code. */
+/** @brief Native platform error code (for example NSError or VkResult). */
 struct PlatformErrorPayload {
   std::int64_t code{0};
 };

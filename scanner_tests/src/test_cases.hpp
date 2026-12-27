@@ -17,6 +17,7 @@ void test_image_enhancements();
 void test_image_background_normalization();
 void test_image_geometry();
 void test_gpu_image_pipeline();
+void test_gpu_image_large_dispatch();
 void test_c_api_image_processing();
 void test_c_api();
 void test_transport_registry_contract();

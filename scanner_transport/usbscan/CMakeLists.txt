@@ -3,7 +3,7 @@ add_library(scanner_transport_usbscan STATIC
 )
 add_library(scanner_transport::usbscan ALIAS scanner_transport_usbscan)
 
-if (NOT WIN32)
+if (NOT SCANNER_TARGET_WINDOWS)
     message(FATAL_ERROR "scanner_transport_usbscan is only available on Windows")
 endif()
 

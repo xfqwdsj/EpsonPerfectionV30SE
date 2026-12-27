@@ -2,12 +2,15 @@
 #include "scanner/core/detail/image_math.hpp"
 #include "scanner/core/detail/numeric.hpp"
 #include "scanner/core/error.hpp"
+#include "scanner/core/gpu_backend_policy.hpp"
+#include "scanner/core/gpu_backend_support.hpp"
 #include "scanner/core/image.hpp"
 #include "scanner/core/image_gpu.hpp"
 #include "scanner/core/image_pipeline.hpp"
 #include "scanner/core/scan_options.hpp"
 #include "scanner/core/types.hpp"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_gpu_support.h"
 
 #include <algorithm>
 #include <array>
@@ -1395,7 +1398,9 @@ template <typename T>
   return {};
 }
 
-[[nodiscard]] auto apply_binary_ordered_stage(Backend& backend, GpuImage& image) -> Result<ProcessingResult> {
+[[nodiscard]] auto
+apply_binary_ordered_stage(Backend& backend, GpuImage& image, const ProcessingBackend backend_used)
+  -> Result<ProcessingResult> {
   const std::uint32_t bytes_per_row = detail::ceil_div_u32(image.width, detail::kBitsPerByte);
   auto destination = allocate_gpu_image(backend, image.width, image.height, PixelFormat::binary1);
   if (!destination) {
@@ -1419,10 +1424,11 @@ template <typename T>
   if (!cpu) {
     return std::unexpected(cpu.error());
   }
-  return ProcessingResult{.image = std::move(*cpu), .backend_used = ProcessingBackend::metal};
+  return ProcessingResult{.image = std::move(*cpu), .backend_used = backend_used};
 }
 
-[[nodiscard]] auto apply_binary_fallback_stage(Backend& backend, const GpuImage& image)
+[[nodiscard]] auto
+apply_binary_fallback_stage(Backend& backend, const GpuImage& image, const ProcessingBackend backend_used)
   -> Result<ProcessingResult> {
   auto cpu = download_image(backend, image);
   if (!cpu) {
@@ -1431,7 +1437,7 @@ template <typename T>
   if (auto result = convert_to_binary(*cpu, false); !result) {
     return std::unexpected(result.error());
   }
-  return ProcessingResult{.image = std::move(*cpu), .backend_used = ProcessingBackend::metal};
+  return ProcessingResult{.image = std::move(*cpu), .backend_used = backend_used};
 }
 
 [[nodiscard]] auto validate_unit_strength(const double value, const scanner_diagnostic_id diagnostic)
@@ -1645,9 +1651,9 @@ template <typename T>
   return output_size;
 }
 
-[[nodiscard]] auto apply_metal_calibration_stages(Backend& backend,
-                                                  GpuImage& current,
-                                                  const PipelineOptions& options) -> Result<void> {
+[[nodiscard]] auto apply_gpu_calibration_stages(Backend& backend,
+                                                GpuImage& current,
+                                                const PipelineOptions& options) -> Result<void> {
   if (options.dark_levels && options.white_levels) {
     const auto& dark = *options.dark_levels;
     const auto& white = *options.white_levels;
@@ -1677,10 +1683,10 @@ template <typename T>
   return {};
 }
 
-[[nodiscard]] auto apply_metal_color_management_stages(Backend& backend,
-                                                       GpuImage& current,
-                                                       const PipelineOptions& options,
-                                                       const ImageSize output_size) -> Result<void> {
+[[nodiscard]] auto apply_gpu_color_management_stages(Backend& backend,
+                                                     GpuImage& current,
+                                                     const PipelineOptions& options,
+                                                     const ImageSize output_size) -> Result<void> {
   if (auto result = apply_geometry_stage(backend, current, options.geometry, output_size); !result) {
     return std::unexpected(result.error());
   }
@@ -1706,9 +1712,9 @@ template <typename T>
   return {};
 }
 
-[[nodiscard]] auto apply_metal_enhancement_stages(Backend& backend,
-                                                  GpuImage& current,
-                                                  const PipelineOptions& options) -> Result<void> {
+[[nodiscard]] auto apply_gpu_enhancement_stages(Backend& backend,
+                                                GpuImage& current,
+                                                const PipelineOptions& options) -> Result<void> {
   if (auto result =
         apply_background_normalization_stage(backend, current, options.enhancement.background_normalization);
       !result) {
@@ -1741,9 +1747,8 @@ template <typename T>
   return {};
 }
 
-[[nodiscard]] auto apply_metal_output_stages(Backend& backend,
-                                             GpuImage& current,
-                                             const PipelineOptions& options) -> Result<void> {
+[[nodiscard]] auto
+apply_gpu_output_stages(Backend& backend, GpuImage& current, const PipelineOptions& options) -> Result<void> {
   if (auto result = apply_gamma_tone_stage(backend, current, options); !result) {
     return std::unexpected(result.error());
   }
@@ -1762,9 +1767,11 @@ template <typename T>
   return {};
 }
 
-[[nodiscard]] auto
-run_metal_pipeline(Backend& backend, Image image, const PipelineOptions& options, const ImageSize output_size)
-  -> Result<ProcessingResult> {
+[[nodiscard]] auto run_gpu_pipeline(Backend& backend,
+                                    Image image,
+                                    const PipelineOptions& options,
+                                    const ImageSize output_size,
+                                    const ProcessingBackend backend_used) -> Result<ProcessingResult> {
   auto current_result = upload_image(backend, image);
   if (!current_result) {
     return std::unexpected(current_result.error());
@@ -1773,30 +1780,30 @@ run_metal_pipeline(Backend& backend, Image image, const PipelineOptions& options
   image.pixels.clear();
   image.pixels.shrink_to_fit();
 
-  if (auto result = apply_metal_calibration_stages(backend, current, options); !result) {
+  if (auto result = apply_gpu_calibration_stages(backend, current, options); !result) {
     return std::unexpected(result.error());
   }
-  if (auto result = apply_metal_color_management_stages(backend, current, options, output_size); !result) {
+  if (auto result = apply_gpu_color_management_stages(backend, current, options, output_size); !result) {
     return std::unexpected(result.error());
   }
-  if (auto result = apply_metal_enhancement_stages(backend, current, options); !result) {
+  if (auto result = apply_gpu_enhancement_stages(backend, current, options); !result) {
     return std::unexpected(result.error());
   }
-  if (auto result = apply_metal_output_stages(backend, current, options); !result) {
+  if (auto result = apply_gpu_output_stages(backend, current, options); !result) {
     return std::unexpected(result.error());
   }
   if (const bool wants_binary = options.output_color_mode == ColorMode::binary;
       wants_binary && current.format != PixelFormat::binary1) {
     if (options.ordered_dither) {
-      return apply_binary_ordered_stage(backend, current);
+      return apply_binary_ordered_stage(backend, current, backend_used);
     }
-    return apply_binary_fallback_stage(backend, current);
+    return apply_binary_fallback_stage(backend, current, backend_used);
   }
   auto cpu = download_image(backend, current);
   if (!cpu) {
     return std::unexpected(cpu.error());
   }
-  return ProcessingResult{.image = std::move(*cpu), .backend_used = ProcessingBackend::metal};
+  return ProcessingResult{.image = std::move(*cpu), .backend_used = backend_used};
 }
 
 [[nodiscard]] auto run_cpu_pipeline(Image image, const PipelineOptions& options) -> Result<ProcessingResult> {
@@ -1811,119 +1818,107 @@ run_metal_pipeline(Backend& backend, Image image, const PipelineOptions& options
 
 auto kernel_entry_name(const Kernel kernel) noexcept -> const char* {
   switch (kernel) {
-  case Kernel::lut8:
-    return "apply_lut_8";
-  case Kernel::lut16:
-    return "apply_lut_16";
-  case Kernel::shading8:
-    return "apply_shading_8";
-  case Kernel::shading16:
-    return "apply_shading_16";
-  case Kernel::crop8:
-    return "crop_copy_8";
-  case Kernel::crop16:
-    return "crop_copy_16";
-  case Kernel::resize8:
-    return "resize_8";
-  case Kernel::resize16:
-    return "resize_16";
-  case Kernel::color_matrix8:
-    return "color_matrix_8";
-  case Kernel::color_matrix16:
-    return "color_matrix_16";
-  case Kernel::color_adjustments8:
-    return "color_adjustments_8";
-  case Kernel::color_adjustments16:
-    return "color_adjustments_16";
-  case Kernel::background_tiles8:
-    return "background_tiles_8";
-  case Kernel::background_tiles16:
-    return "background_tiles_16";
-  case Kernel::background_reference:
-    return "background_reference";
-  case Kernel::background_smooth:
-    return "background_smooth";
-  case Kernel::background_refine:
-    return "background_refine";
-  case Kernel::background_seed8:
-    return "background_seed_8";
-  case Kernel::background_seed16:
-    return "background_seed_16";
-  case Kernel::background_apply8:
-    return "background_apply_8";
-  case Kernel::background_apply16:
-    return "background_apply_16";
-  case Kernel::sample8:
-    return "sample_8";
-  case Kernel::sample16:
-    return "sample_16";
-  case Kernel::descreen8:
-    return "descreen_8";
-  case Kernel::descreen16:
-    return "descreen_16";
-  case Kernel::grain8:
-    return "grain_8";
-  case Kernel::grain16:
-    return "grain_16";
-  case Kernel::dust8:
-    return "dust_8";
-  case Kernel::dust16:
-    return "dust_16";
-  case Kernel::unsharp_h8:
-    return "unsharp_horizontal_8";
-  case Kernel::unsharp_h16:
-    return "unsharp_horizontal_16";
-  case Kernel::unsharp_v8:
-    return "unsharp_vertical_8";
-  case Kernel::unsharp_v16:
-    return "unsharp_vertical_16";
-  case Kernel::unsharp_h_k7_8:
-    return "unsharp_horizontal_k7_8";
-  case Kernel::unsharp_h_k7_16:
-    return "unsharp_horizontal_k7_16";
-  case Kernel::unsharp_h_k9_8:
-    return "unsharp_horizontal_k9_8";
-  case Kernel::unsharp_h_k9_16:
-    return "unsharp_horizontal_k9_16";
-  case Kernel::unsharp_v_k7_8:
-    return "unsharp_vertical_k7_8";
-  case Kernel::unsharp_v_k7_16:
-    return "unsharp_vertical_k7_16";
-  case Kernel::unsharp_v_k9_8:
-    return "unsharp_vertical_k9_8";
-  case Kernel::unsharp_v_k9_16:
-    return "unsharp_vertical_k9_16";
-  case Kernel::grayscale8:
-    return "grayscale_8";
-  case Kernel::grayscale16:
-    return "grayscale_16";
-  case Kernel::binary8:
-    return "binary_ordered_8";
-  case Kernel::binary16:
-    return "binary_ordered_16";
+#define SCANNER_GPU_KERNEL(name, entry)                                                                      \
+  case Kernel::name:                                                                                         \
+    return #entry;
+#include "kernel_manifest.def"
+
+#undef SCANNER_GPU_KERNEL
   case Kernel::count:
     break;
   }
   return "";
 }
-
 } // namespace scanner::core::gpu
 
 namespace scanner::core {
 
-auto processing_backend_info(const ProcessingBackend backend) noexcept -> ProcessingBackendInfo {
+namespace {
+
+[[nodiscard]] auto create_requested_backend(const ProcessingBackend backend)
+  -> Result<std::unique_ptr<gpu::Backend>> {
   switch (backend) {
-  case ProcessingBackend::cpu:
-    return ProcessingBackendInfo{.compiled = true, .available = true};
-  case ProcessingBackend::automatic:
+#if SCANNER_GPU_SUPPORTS_METAL
   case ProcessingBackend::metal:
-#ifdef SCANNER_GPU_METAL
+#if SCANNER_HAVE_METAL
+    return gpu::create_metal_backend();
+#else
+    return std::unexpected(
+      make_error(SCANNER_STATUS_NOT_SUPPORTED, SCANNER_DIAGNOSTIC_GPU_METAL_NOT_COMPILED));
+#endif
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+  case ProcessingBackend::vulkan:
+#if SCANNER_HAVE_VULKAN
+    return gpu::create_vulkan_backend();
+#else
+    return std::unexpected(
+      make_error(SCANNER_STATUS_NOT_SUPPORTED, SCANNER_DIAGNOSTIC_GPU_VULKAN_NOT_COMPILED));
+#endif
+#endif
+  case ProcessingBackend::automatic:
+  case ProcessingBackend::cpu:
+    break;
+  }
+  return std::unexpected(make_error(SCANNER_STATUS_INTERNAL, SCANNER_DIAGNOSTIC_INTERNAL_INVARIANT));
+}
+
+// Default selection policy is deliberately separate from platform support and build inclusion.
+// The policy file defines the platform preference order; runtime availability determines whether
+// an entry can be selected.
+[[nodiscard]] auto automatic_accelerated_backend() noexcept -> std::optional<ProcessingBackend> {
+  for (const auto backend : kDefaultGpuBackendPreference) {
+    if (processing_backend_info(backend).available) {
+      return backend;
+    }
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] auto specific_backend_info(const ProcessingBackend backend) noexcept -> ProcessingBackendInfo {
+  switch (backend) {
+#if SCANNER_GPU_SUPPORTS_METAL
+  case ProcessingBackend::metal:
+#if SCANNER_HAVE_METAL
     return ProcessingBackendInfo{.compiled = true, .available = gpu::metal_backend_available()};
 #else
-    return ProcessingBackendInfo{.compiled = false, .available = false};
+    return ProcessingBackendInfo{};
 #endif
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+  case ProcessingBackend::vulkan:
+#if SCANNER_HAVE_VULKAN
+    return ProcessingBackendInfo{.compiled = true, .available = gpu::vulkan_backend_available()};
+#else
+    return ProcessingBackendInfo{};
+#endif
+#endif
+  case ProcessingBackend::automatic:
+  case ProcessingBackend::cpu:
+    break;
   }
   return ProcessingBackendInfo{};
+}
+
+} // namespace
+
+auto processing_backend_info(const ProcessingBackend backend) noexcept -> ProcessingBackendInfo {
+  if (backend == ProcessingBackend::cpu) {
+    return ProcessingBackendInfo{.compiled = true, .available = true};
+  }
+  if (backend != ProcessingBackend::automatic) {
+    return specific_backend_info(backend);
+  }
+  ProcessingBackendInfo result{};
+  for (const auto candidate : kSupportedProcessingBackends) {
+    if (candidate == ProcessingBackend::automatic || candidate == ProcessingBackend::cpu) {
+      continue;
+    }
+    const auto [compiled, available] = specific_backend_info(candidate);
+    result.compiled = result.compiled || compiled;
+    result.available = result.available || available;
+  }
+  return result;
 }
 
 auto processing_backend_name(const ProcessingBackend backend) noexcept -> std::string_view {
@@ -1932,8 +1927,14 @@ auto processing_backend_name(const ProcessingBackend backend) noexcept -> std::s
     return "auto";
   case ProcessingBackend::cpu:
     return "cpu";
+#if SCANNER_GPU_SUPPORTS_METAL
   case ProcessingBackend::metal:
     return "metal";
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+  case ProcessingBackend::vulkan:
+    return "vulkan";
+#endif
   }
   return "unknown";
 }
@@ -1941,16 +1942,29 @@ auto processing_backend_name(const ProcessingBackend backend) noexcept -> std::s
 auto apply_image_pipeline_with_backend(Image image,
                                        const PipelineOptions& options,
                                        const ProcessingBackend requested) -> Result<ProcessingResult> {
+  if (!is_supported_processing_backend(requested)) {
+    return std::unexpected(make_allowed_values_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                                     SCANNER_DIAGNOSTIC_UNKNOWN_PROCESSING_BACKEND,
+                                                     static_cast<std::int64_t>(std::to_underlying(requested)),
+                                                     supported_processing_backend_ids()));
+  }
   if (requested == ProcessingBackend::cpu) {
     return gpu::run_cpu_pipeline(std::move(image), options);
   }
 
-  if (const auto [compiled, available] = processing_backend_info(ProcessingBackend::metal); !available) {
-    if (requested == ProcessingBackend::automatic) {
+  std::optional<ProcessingBackend> selected;
+  if (requested == ProcessingBackend::automatic) {
+    selected = automatic_accelerated_backend();
+    if (!selected.has_value()) {
       return gpu::run_cpu_pipeline(std::move(image), options);
     }
-    return std::unexpected(
-      make_error(SCANNER_STATUS_NOT_SUPPORTED, SCANNER_DIAGNOSTIC_GPU_PROCESSING_UNAVAILABLE));
+  } else {
+    if (const auto [compiled, available] = processing_backend_info(requested); !compiled || !available) {
+      if (auto unavailable = create_requested_backend(requested); !unavailable) {
+        return std::unexpected(unavailable.error());
+      }
+    }
+    selected = requested;
   }
 
   if (image.format == PixelFormat::binary1) {
@@ -1974,22 +1988,12 @@ auto apply_image_pipeline_with_backend(Image image,
     return std::unexpected(validation.error());
   }
 
-  auto backend_result = [&] -> Result<std::unique_ptr<gpu::Backend>> {
-#ifdef SCANNER_GPU_METAL
-    return gpu::create_metal_backend();
-#else
-    return std::unexpected(
-      make_error(SCANNER_STATUS_NOT_SUPPORTED, SCANNER_DIAGNOSTIC_GPU_METAL_NOT_COMPILED));
-#endif
-  }();
+  auto backend_result = create_requested_backend(*selected);
   if (!backend_result) {
-    if (requested == ProcessingBackend::automatic) {
-      return gpu::run_cpu_pipeline(std::move(image), options);
-    }
     return std::unexpected(backend_result.error());
   }
 
-  auto result = gpu::run_metal_pipeline(**backend_result, std::move(image), options, *validation);
+  auto result = gpu::run_gpu_pipeline(**backend_result, std::move(image), options, *validation, *selected);
   if (!result) {
     return std::unexpected(result.error());
   }

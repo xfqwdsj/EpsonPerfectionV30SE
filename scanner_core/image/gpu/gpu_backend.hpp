@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 
@@ -14,51 +15,11 @@ inline constexpr std::uint32_t kDefaultThreadgroupSize = 64U;
 inline constexpr std::size_t kMaxKernelBuffers = 5U;
 
 enum class Kernel : std::uint8_t {
-  lut8,
-  lut16,
-  shading8,
-  shading16,
-  crop8,
-  crop16,
-  resize8,
-  resize16,
-  color_matrix8,
-  color_matrix16,
-  color_adjustments8,
-  color_adjustments16,
-  background_tiles8,
-  background_tiles16,
-  background_reference,
-  background_smooth,
-  background_refine,
-  background_seed8,
-  background_seed16,
-  background_apply8,
-  background_apply16,
-  sample8,
-  sample16,
-  descreen8,
-  descreen16,
-  grain8,
-  grain16,
-  dust8,
-  dust16,
-  unsharp_h8,
-  unsharp_h16,
-  unsharp_v8,
-  unsharp_v16,
-  unsharp_h_k7_8,
-  unsharp_h_k7_16,
-  unsharp_h_k9_8,
-  unsharp_h_k9_16,
-  unsharp_v_k7_8,
-  unsharp_v_k7_16,
-  unsharp_v_k9_8,
-  unsharp_v_k9_16,
-  grayscale8,
-  grayscale16,
-  binary8,
-  binary16,
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage) -- Generates enumerators from the shared kernel manifest.
+#define SCANNER_GPU_KERNEL(name, entry) name,
+#include "kernel_manifest.def"
+
+#undef SCANNER_GPU_KERNEL
   count,
 };
 
@@ -100,9 +61,14 @@ public:
 
 [[nodiscard]] auto kernel_entry_name(Kernel kernel) noexcept -> const char*;
 
-#ifdef SCANNER_GPU_METAL
+#if SCANNER_HAVE_METAL
 [[nodiscard]] auto create_metal_backend() -> Result<std::unique_ptr<Backend>>;
 [[nodiscard]] auto metal_backend_available() noexcept -> bool;
+#endif
+
+#if SCANNER_HAVE_VULKAN
+[[nodiscard]] auto create_vulkan_backend() -> Result<std::unique_ptr<Backend>>;
+[[nodiscard]] auto vulkan_backend_available() noexcept -> bool;
 #endif
 
 } // namespace scanner::core::gpu

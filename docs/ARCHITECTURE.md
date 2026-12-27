@@ -23,7 +23,7 @@
 
 传输实现只负责字节流、超时与取消。libusb 后端处理 USB 设备发现、接口认领、bulk 端点读写、短读和 macOS 的包对齐限制；usbscan 后端在 Windows 上先按 SetupAPI 设备身份筛选匹配的 still-image 接口，再通过接口路径与 `usbscan.sys` 提供的 IOCTL、`ReadFile`/`WriteFile` 访问保持原厂驱动绑定的设备，匹配候选失败时保留结构化错误，仍有成功候选时继续返回可用设备；mock 后端提供确定性的固件、协议和图像响应。三者都实现相同的 `Transport` 契约，因此驱动不区分数据来自哪类 USB 传输或测试后端。
 
-C ABI 的图像与扫描资源遵循所有权分离原则。调用方拥有不透明句柄、输入视图和输出缓冲区；核心在调用期间借用输入，成功时只写入调用方提供的容量。错误通过 `scanner_result` 返回，包含稳定的 `scanner_status`、显式数值的诊断 ID 和类型化事实载荷；未激活的诊断成员保持清零。可分配载荷（例如 `PATH`）由结果持有并由 `scanner_result_free()` 释放。离散整数集合载荷 `ALLOWED_VALUES` 的 `values` 指针借用库内不可变、静态生命周期的 `int64_t` 数组，不由 `scanner_result` 拥有且不得释放；调用方如需长期保存，应在调用 `scanner_result_free()` 前复制内容。实现不得让 C++ 异常跨越 C 边界。线程、取消、可空参数和缓冲区长度的完整契约以 `scanner_core/include/scanner/scanner_c_api.h` 与 `scanner_core/include/scanner/scanner_diagnostics.h` 为准。
+C ABI 的图像与扫描资源遵循所有权分离原则。调用方拥有不透明句柄、输入视图和输出缓冲区；核心在调用期间借用输入，成功时只写入调用方提供的容量。错误通过 `scanner_result` 返回，包含稳定的 `scanner_status`、显式数值的诊断 ID 和类型化事实载荷；未激活的诊断成员保持清零。可分配载荷（例如 `PATH`）由结果持有并由 `scanner_result_free()` 释放。离散整数集合载荷 `ALLOWED_VALUES` 的 `values` 指针借用库内不可变、静态生命周期的 `int64_t` 数组，不由 `scanner_result` 拥有且不得释放；调用方如需长期保存，应在调用 `scanner_result_free()` 前复制内容。实现不得让 C++ 异常跨越 C 边界。公共 C ABI 头的最低 C 语言标准为 C23；C++ 消费方以 C++23 编译同一组头文件。线程、取消、可空参数和缓冲区长度的完整契约以 `scanner_core/include/scanner/scanner_c_api.h` 与 `scanner_core/include/scanner/scanner_diagnostics.h` 为准。
 
 平台支持集合、构建包含和默认传输选择是三个独立概念。公共头依据目标平台支持集合声明传输后端枚举（固定 `uint32_t` 底层类型）与后端专用诊断/负载，保留稳定 ABI ID，并让同一平台不同构建配置看到一致的枚举与结构布局；跨后端诊断保持共享。不同目标平台可能因后端专用成员裁剪而具有不同结构布局，调用方必须使用与所链接库一致的目标平台头文件和 ABI 修订重新构建，不能混用旧二进制。
 

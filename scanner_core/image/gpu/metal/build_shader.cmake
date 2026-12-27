@@ -3,53 +3,27 @@ if(NOT DEFINED SLANGC OR NOT DEFINED XCRUN OR NOT DEFINED SHADER_SOURCE OR
   message(FATAL_ERROR "build_shader.cmake requires SLANGC, XCRUN, SHADER_SOURCE, OUTPUT_DIR, and OUTPUT_METALLIB")
 endif()
 
-set(ENTRY_NAMES
-    apply_lut_8
-    apply_lut_16
-    apply_shading_8
-    apply_shading_16
-    crop_copy_8
-    crop_copy_16
-    resize_8
-    resize_16
-    color_matrix_8
-    color_matrix_16
-    color_adjustments_8
-    color_adjustments_16
-    background_tiles_8
-    background_tiles_16
-    background_reference
-    background_smooth
-    background_refine
-    background_seed_8
-    background_seed_16
-    background_apply_8
-    background_apply_16
-    sample_8
-    sample_16
-    descreen_8
-    descreen_16
-    grain_8
-    grain_16
-    dust_8
-    dust_16
-    unsharp_horizontal_8
-    unsharp_horizontal_16
-    unsharp_vertical_8
-    unsharp_vertical_16
-    unsharp_horizontal_k7_8
-    unsharp_horizontal_k7_16
-    unsharp_horizontal_k9_8
-    unsharp_horizontal_k9_16
-    unsharp_vertical_k7_8
-    unsharp_vertical_k7_16
-    unsharp_vertical_k9_8
-    unsharp_vertical_k9_16
-    grayscale_8
-    grayscale_16
-    binary_ordered_8
-    binary_ordered_16)
-
+if(NOT DEFINED MANIFEST)
+  message(FATAL_ERROR "build_shader.cmake requires MANIFEST")
+endif()
+file(STRINGS "${MANIFEST}" MANIFEST_LINES REGEX "^SCANNER_GPU_KERNEL\\(")
+if(NOT MANIFEST_LINES)
+  message(FATAL_ERROR "No SCANNER_GPU_KERNEL entries found in ${MANIFEST}")
+endif()
+set(ENTRY_NAMES)
+set(SEEN_ENTRY_NAMES)
+foreach(MANIFEST_LINE IN LISTS MANIFEST_LINES)
+  string(REGEX MATCH "^SCANNER_GPU_KERNEL\\(([A-Za-z0-9_]+), ([A-Za-z0-9_]+)\\)" MANIFEST_MATCH "${MANIFEST_LINE}")
+  if(NOT MANIFEST_MATCH)
+    message(FATAL_ERROR "Malformed kernel manifest line: ${MANIFEST_LINE}")
+  endif()
+  set(ENTRY "${CMAKE_MATCH_2}")
+  if(ENTRY IN_LIST SEEN_ENTRY_NAMES)
+    message(FATAL_ERROR "Duplicate kernel manifest entry: ${MANIFEST_LINE}")
+  endif()
+  list(APPEND SEEN_ENTRY_NAMES "${ENTRY}")
+  list(APPEND ENTRY_NAMES "${ENTRY}")
+endforeach()
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 set(AIR_FILES)
 

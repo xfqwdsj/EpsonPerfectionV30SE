@@ -3,6 +3,7 @@
 
 #include "scanner/scanner_c_api.h"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_gpu_support.h"
 #include "scanner/scanner_transport_support.h"
 #include "test_support.hpp"
 
@@ -15,6 +16,196 @@
 #include <string_view>
 
 using namespace scanner_test;
+
+namespace {
+
+struct PlatformGpuBackendCase {
+  scanner_processing_backend backend;
+  bool compiled;
+  scanner_diagnostic_id not_compiled;
+};
+
+constexpr std::array kPlatformGpuBackendCases{
+#if SCANNER_GPU_SUPPORTS_METAL
+  PlatformGpuBackendCase{
+    .backend = SCANNER_PROCESSING_BACKEND_METAL,
+    .compiled = SCANNER_HAVE_METAL != 0,
+    .not_compiled = SCANNER_DIAGNOSTIC_GPU_METAL_NOT_COMPILED,
+  },
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+  PlatformGpuBackendCase{
+    .backend = SCANNER_PROCESSING_BACKEND_VULKAN,
+    .compiled = SCANNER_HAVE_VULKAN != 0,
+    .not_compiled = SCANNER_DIAGNOSTIC_GPU_VULKAN_NOT_COMPILED,
+  },
+#endif
+};
+
+constexpr std::array<std::int64_t, 2U + SCANNER_GPU_SUPPORTS_METAL + SCANNER_GPU_SUPPORTS_VULKAN>
+  kExpectedProcessingBackendIds{
+    0,
+    1,
+#if SCANNER_GPU_SUPPORTS_METAL
+    2,
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+    3,
+#endif
+};
+
+[[nodiscard]] auto expect_invalid_processing_backend_result(scanner_result result,
+                                                            const std::int64_t expected_value) -> bool {
+  bool matches = result.status == SCANNER_STATUS_INVALID_ARGUMENT &&
+                 result.diagnostic.id == SCANNER_DIAGNOSTIC_UNKNOWN_PROCESSING_BACKEND &&
+                 result.diagnostic.payload_kind == SCANNER_DIAGNOSTIC_PAYLOAD_ALLOWED_VALUES &&
+                 result.diagnostic.allowed_values.value == expected_value &&
+                 result.diagnostic.allowed_values.count == kExpectedProcessingBackendIds.size() &&
+                 result.diagnostic.allowed_values.values != nullptr;
+  if (matches) {
+    matches = std::ranges::equal(
+      std::span(result.diagnostic.allowed_values.values, result.diagnostic.allowed_values.count),
+      kExpectedProcessingBackendIds);
+  }
+  scanner_result_free(&result);
+  matches = matches && result.status == SCANNER_STATUS_OK &&
+            result.diagnostic.payload_kind == SCANNER_DIAGNOSTIC_PAYLOAD_NONE &&
+            result.diagnostic.allowed_values.values == nullptr &&
+            result.diagnostic.allowed_values.count == 0U;
+  return matches;
+}
+
+struct GpuContractContext {
+  const scanner_image_view* input_view{nullptr};
+  const scanner_postprocess_options* postprocess{nullptr};
+  scanner_image_view* processed_view{nullptr};
+  std::span<std::uint8_t> backend_pixels;
+  std::size_t* backend_required{nullptr};
+  std::span<const std::uint8_t> processed_pixels;
+};
+
+[[nodiscard]] auto check_platform_gpu_backends(const GpuContractContext& context) -> bool {
+  bool any_gpu_available = false;
+  for (const auto& [backend, compiled, not_compiled] : kPlatformGpuBackendCases) {
+    int raw_gpu_available = -1;
+    EXPECT_EQ(result_status(scanner_image_processing_backend_available(backend, &raw_gpu_available)),
+              SCANNER_STATUS_OK);
+    const bool gpu_available = raw_gpu_available == 1;
+    if (!compiled) {
+      EXPECT_FALSE(gpu_available);
+    }
+    if (gpu_available) {
+      any_gpu_available = true;
+    }
+
+    scanner_processing_backend used_backend = SCANNER_PROCESSING_BACKEND_CPU;
+    scanner_result gpu_process = scanner_image_process_with_backend(context.input_view,
+                                                                    context.postprocess,
+                                                                    context.processed_view,
+                                                                    context.backend_pixels.data(),
+                                                                    context.backend_pixels.size(),
+                                                                    context.backend_required,
+                                                                    backend,
+                                                                    &used_backend);
+    if (gpu_available) {
+      EXPECT_EQ(gpu_process.status, SCANNER_STATUS_OK);
+      EXPECT_EQ(used_backend, backend);
+      EXPECT_TRUE(std::ranges::equal(context.backend_pixels, context.processed_pixels));
+    } else {
+      EXPECT_EQ(gpu_process.status, SCANNER_STATUS_NOT_SUPPORTED);
+      EXPECT_EQ(used_backend, SCANNER_PROCESSING_BACKEND_AUTO);
+      EXPECT_EQ(context.processed_view->width, 0U);
+      if (!compiled) {
+        EXPECT_EQ(gpu_process.diagnostic.id, not_compiled);
+      } else {
+        EXPECT_TRUE(gpu_process.diagnostic.id != SCANNER_DIAGNOSTIC_NONE);
+        EXPECT_EQ(gpu_process.diagnostic.payload_kind, SCANNER_DIAGNOSTIC_PAYLOAD_PLATFORM);
+      }
+    }
+    scanner_result_free(&gpu_process);
+  }
+  return any_gpu_available;
+}
+
+void check_invalid_processing_backend_contract(const GpuContractContext& context,
+                                               const scanner_processing_backend backend,
+                                               const std::int64_t expected_value) {
+  int query_available = -1;
+  EXPECT_TRUE(expect_invalid_processing_backend_result(
+    scanner_image_processing_backend_available(backend, &query_available), expected_value));
+  EXPECT_EQ(query_available, 0);
+  scanner_processing_backend used_backend = SCANNER_PROCESSING_BACKEND_CPU;
+  EXPECT_TRUE(
+    expect_invalid_processing_backend_result(scanner_image_process_with_backend(context.input_view,
+                                                                                context.postprocess,
+                                                                                context.processed_view,
+                                                                                context.backend_pixels.data(),
+                                                                                context.backend_pixels.size(),
+                                                                                context.backend_required,
+                                                                                backend,
+                                                                                &used_backend),
+                                             expected_value));
+  EXPECT_EQ(used_backend, SCANNER_PROCESSING_BACKEND_AUTO);
+}
+
+void check_automatic_processing_backend(const GpuContractContext& context, const bool any_gpu_available) {
+  scanner_processing_backend used_backend = SCANNER_PROCESSING_BACKEND_AUTO;
+  EXPECT_EQ(result_status(scanner_image_process_with_backend(context.input_view,
+                                                             context.postprocess,
+                                                             context.processed_view,
+                                                             context.backend_pixels.data(),
+                                                             context.backend_pixels.size(),
+                                                             context.backend_required,
+                                                             SCANNER_PROCESSING_BACKEND_AUTO,
+                                                             &used_backend)),
+            SCANNER_STATUS_OK);
+  if (any_gpu_available) {
+    EXPECT_TRUE(used_backend != SCANNER_PROCESSING_BACKEND_CPU);
+  } else {
+    EXPECT_EQ(used_backend, SCANNER_PROCESSING_BACKEND_CPU);
+  }
+  EXPECT_TRUE(std::ranges::equal(context.backend_pixels, context.processed_pixels));
+}
+
+void check_platform_gpu_contract(const scanner_image_view& input_view,
+                                 const scanner_postprocess_options& postprocess,
+                                 scanner_image_view& processed_view,
+                                 const std::span<std::uint8_t> backend_pixels,
+                                 std::size_t& backend_required,
+                                 const std::span<const std::uint8_t> processed_pixels,
+                                 const int auto_available) {
+  const GpuContractContext context{
+    .input_view = &input_view,
+    .postprocess = &postprocess,
+    .processed_view = &processed_view,
+    .backend_pixels = backend_pixels,
+    .backend_required = &backend_required,
+    .processed_pixels = processed_pixels,
+  };
+  const bool any_gpu_available = check_platform_gpu_backends(context);
+  EXPECT_EQ(auto_available, any_gpu_available ? 1 : 0);
+
+  // The C ABI must reject both unknown IDs and IDs supported only by another platform.
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- Intentional invalid ABI value.
+  constexpr auto invalid_backend = static_cast<scanner_processing_backend>(99U);
+  check_invalid_processing_backend_contract(context, invalid_backend, 99);
+
+#if SCANNER_GPU_SUPPORTS_METAL && !SCANNER_GPU_SUPPORTS_VULKAN
+  constexpr std::uint32_t unsupported_platform_id = 3U;
+#elif SCANNER_GPU_SUPPORTS_VULKAN && !SCANNER_GPU_SUPPORTS_METAL
+  constexpr std::uint32_t unsupported_platform_id = 2U;
+#endif
+#if (SCANNER_GPU_SUPPORTS_METAL && !SCANNER_GPU_SUPPORTS_VULKAN) ||                                          \
+  (SCANNER_GPU_SUPPORTS_VULKAN && !SCANNER_GPU_SUPPORTS_METAL)
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- Intentional cross-platform ID.
+  constexpr auto unsupported_backend = static_cast<scanner_processing_backend>(unsupported_platform_id);
+  check_invalid_processing_backend_contract(context, unsupported_backend, unsupported_platform_id);
+#endif
+
+  check_automatic_processing_backend(context, any_gpu_available);
+}
+
+} // namespace
 
 void test_c_api_image_processing() {
   constexpr std::array<std::uint8_t, 12> postprocess_input{
@@ -191,18 +382,12 @@ void test_c_api_image_processing() {
               scanner_image_processing_backend_available(SCANNER_PROCESSING_BACKEND_CPU, &backend_available)),
             SCANNER_STATUS_OK);
   EXPECT_EQ(backend_available, 1);
-  EXPECT_EQ(result_status(scanner_image_processing_backend_available(SCANNER_PROCESSING_BACKEND_AUTO,
-                                                                     &backend_available)),
+  int auto_available = -1;
+  EXPECT_EQ(result_status(
+              scanner_image_processing_backend_available(SCANNER_PROCESSING_BACKEND_AUTO, &auto_available)),
             SCANNER_STATUS_OK);
-  EXPECT_EQ(result_status(scanner_image_processing_backend_available(SCANNER_PROCESSING_BACKEND_METAL,
-                                                                     &backend_available)),
-            SCANNER_STATUS_OK);
-  const bool metal_backend_available = backend_available != 0;
-  EXPECT_EQ(
-    result_status(scanner_image_processing_backend_available(SCANNER_PROCESSING_BACKEND_CPU, nullptr)),
-    SCANNER_STATUS_INVALID_ARGUMENT);
 
-  scanner_processing_backend used_backend = SCANNER_PROCESSING_BACKEND_METAL;
+  scanner_processing_backend used_backend = SCANNER_PROCESSING_BACKEND_AUTO;
   std::size_t backend_required = 0;
   EXPECT_EQ(result_status(scanner_image_process_with_backend(&input_view,
                                                              &postprocess,
@@ -234,40 +419,13 @@ void test_c_api_image_processing() {
   EXPECT_EQ(backend_pixels, processed_pixels);
   EXPECT_EQ(processed_view.pixels, backend_pixels.data());
 
-  used_backend = SCANNER_PROCESSING_BACKEND_CPU;
-  const auto metal_process =
-    result_status(scanner_image_process_with_backend(&input_view,
-                                                     &postprocess,
-                                                     &processed_view,
-                                                     backend_pixels.data(),
-                                                     backend_pixels.size(),
-                                                     &backend_required,
-                                                     SCANNER_PROCESSING_BACKEND_METAL,
-                                                     &used_backend));
-  if (metal_backend_available) {
-    EXPECT_EQ(metal_process, SCANNER_STATUS_OK);
-    EXPECT_EQ(used_backend, SCANNER_PROCESSING_BACKEND_METAL);
-    EXPECT_EQ(backend_pixels, processed_pixels);
-  } else {
-    EXPECT_EQ(metal_process, SCANNER_STATUS_NOT_SUPPORTED);
-    EXPECT_EQ(used_backend, SCANNER_PROCESSING_BACKEND_AUTO);
-    EXPECT_EQ(processed_view.width, 0U);
-  }
-
-  used_backend = SCANNER_PROCESSING_BACKEND_AUTO;
-  EXPECT_EQ(result_status(scanner_image_process_with_backend(&input_view,
-                                                             &postprocess,
-                                                             &processed_view,
-                                                             backend_pixels.data(),
-                                                             backend_pixels.size(),
-                                                             &backend_required,
-                                                             SCANNER_PROCESSING_BACKEND_AUTO,
-                                                             &used_backend)),
-            SCANNER_STATUS_OK);
-  EXPECT_EQ(used_backend,
-            metal_backend_available ? SCANNER_PROCESSING_BACKEND_METAL : SCANNER_PROCESSING_BACKEND_CPU);
-  EXPECT_EQ(backend_pixels, processed_pixels);
-
+  check_platform_gpu_contract(input_view,
+                              postprocess,
+                              processed_view,
+                              std::span<std::uint8_t>{backend_pixels},
+                              backend_required,
+                              std::span<const std::uint8_t>{processed_pixels},
+                              auto_available);
   std::array<std::uint8_t, 4> sentinel_pixels{0xAA, 0xBB, 0xCC, 0xDD};
   used_backend = SCANNER_PROCESSING_BACKEND_CPU;
   EXPECT_EQ(result_status(scanner_image_process_with_backend(&input_view,

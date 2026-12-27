@@ -4,11 +4,13 @@
 
 平台无关部分包括设备协议、固件策略、图像处理、C ABI、传输抽象和共享命令层。具体 USB 实现、运行环境与用户界面位于外围模块，核心只依赖 `scanner::core::Transport` 以及已编译的图像后端。
 
+公共 C ABI 头的最低 C 语言标准为 C23，C++ 消费方的最低标准为 C++23。头文件使用固定底层类型枚举、`constexpr` 常量和 C23 预处理语法，因此 C 调用方必须以 C23 或更高标准编译包含这些头文件的翻译单元。
+
 ## 文档
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：模块边界、依赖方向、传输组合和跨语言契约。
 - [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md)：V30 SE 驱动来源、协议结论、固件证据与实体机验证结果。
-- [docs/gpu_backend.md](docs/gpu_backend.md)：GPU 图像处理契约、后端选择规则与当前 Metal 实现。
+- [docs/gpu_backend.md](docs/gpu_backend.md)：GPU 图像处理契约、后端选择规则与 Metal/Vulkan 实现。
 - [platform/README.md](platform/README.md)：平台层的职责和权限边界。
 - [platform/macos/README.md](platform/macos/README.md)：V30Scan、macOS 平台 CLI 与 Xcode/CMake 集成。
 
@@ -31,7 +33,7 @@
 
 ## 构建与测试
 
-依赖由 [vcpkg.json](vcpkg.json) 声明，包含 Little CMS、libpng、非 Windows 平台的 libusb，以及供 macOS 构建期生成着色器使用的 host `shader-slang`。依赖版本、feature 和传递依赖均以 manifest 与 CMake 配置为准。
+依赖由 [vcpkg.json](vcpkg.json) 声明，包含 Little CMS、libpng、非 Windows 平台的 libusb、供 macOS 构建期生成 Metal 着色器使用的 host `shader-slang`，以及 Windows/Linux Vulkan 后端使用的 `vulkan` 和 host `shader-slang`；可选的 `gpu-vulkan-validation` feature 安装开发验证所需的 Vulkan validation layers。依赖版本、feature 和传递依赖均以 manifest 与 CMake 配置为准。
 
 仓库的共享 CMake 预设采用隐藏预设与本地用户预设组合。首次使用时：
 
@@ -47,7 +49,7 @@ ctest --preset dev-debug --output-on-failure
 
 Release 使用 `dev-release`。`debug` 预设启用 `SCANNER_ENABLE_MOCK`，`release` 预设关闭它。公共头按目标平台声明项目支持的后端集合；`SCANNER_ENABLE_*` 选择本次实际包含的实现，`HAVE_*` 表示构建结果。默认真实传输后端偏好独立于平台支持集合和本次构建包含项。各预设的具体取值以 [CMakePresets.json](CMakePresets.json) 为准。
 
-macOS 默认启用 `SCANNER_GPU_METAL`，需要 vcpkg 提供的 host `slangc` 和 Xcode Metal 工具链。其他构建可将该选项设为 `OFF`，得到只使用 CPU 后端的核心。
+macOS 默认启用 `SCANNER_ENABLE_METAL`，需要 vcpkg 提供的 host `slangc` 和 Xcode Metal 工具链；Windows/Linux 默认启用 `SCANNER_ENABLE_VULKAN`，需要 host `slangc`、Vulkan loader/headers 与满足 Vulkan 1.2 的驱动。两种后端都可分别设为 `OFF`，得到只使用 CPU 管线的核心构建；`SCANNER_HAVE_*` 由 CMake 明确提供实际编译状态。
 
 `V30Scan` 的 Xcode 工程通过外部构建目标调用同一套 CMake 构建，不维护第二套源文件列表。构建方式与权限说明见 [platform/macos/README.md](platform/macos/README.md)。
 

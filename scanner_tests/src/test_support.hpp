@@ -1,6 +1,8 @@
 #ifndef SCANNER_TESTS_SRC_TEST_SUPPORT_HPP
 #define SCANNER_TESTS_SRC_TEST_SUPPORT_HPP
 
+#include "scanner/core/error.hpp"
+
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -105,6 +107,24 @@ concept HasEnumId =
 
 template <typename ErrorLike> [[nodiscard]] auto describe_error(const ErrorLike& error) -> std::string {
   if constexpr (HasEnumId<ErrorLike>) {
+    if constexpr (requires {
+                    error.status;
+                    error.payload;
+                  }) {
+      if (const auto* const platform = std::get_if<scanner::core::PlatformErrorPayload>(&error.payload)) {
+        return std::format("diagnostic {} (status {}, platform {})",
+                           std::to_underlying(error.id),
+                           std::to_underlying(error.status),
+                           platform->code);
+      }
+      if (const auto* const size = std::get_if<scanner::core::SizePayload>(&error.payload)) {
+        return std::format("diagnostic {} (status {}, expected {}, actual {})",
+                           std::to_underlying(error.id),
+                           std::to_underlying(error.status),
+                           size->expected,
+                           size->actual);
+      }
+    }
     return std::format("diagnostic {}", std::to_underlying(error.id));
   } else if constexpr (requires { error.message; }) {
     return std::string(error.message);

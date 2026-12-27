@@ -1,6 +1,10 @@
 #ifndef SCANNER_SCANNER_C_API_H
 #define SCANNER_SCANNER_C_API_H
 
+/*
+ * Public C ABI header. C consumers require C23 or later; C++ consumers require C++23 or later.
+ */
+
 #ifdef __cplusplus
 #include <cstddef>
 #include <cstdint>
@@ -17,17 +21,13 @@ using std::uint8_t;
 #endif
 
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_gpu_support.h"
 #include "scanner/scanner_transport_support.h"
 
-// Fixed C ABI buffer capacities; C headers cannot use constexpr declarations.
-// NOLINTNEXTLINE(cppcoreguidelines-macro-to-enum,modernize-macro-to-enum,cppcoreguidelines-macro-usage)
-#define SCANNER_DEVICE_NAME_CAPACITY 64U
-// NOLINTNEXTLINE(cppcoreguidelines-macro-to-enum,modernize-macro-to-enum,cppcoreguidelines-macro-usage)
-#define SCANNER_FIRMWARE_SHA256_CAPACITY 65U
-// NOLINTNEXTLINE(cppcoreguidelines-macro-to-enum,modernize-macro-to-enum,cppcoreguidelines-macro-usage)
-#define SCANNER_PAPER_ID_CAPACITY 32U
-// NOLINTNEXTLINE(cppcoreguidelines-macro-to-enum,modernize-macro-to-enum,cppcoreguidelines-macro-usage)
-#define SCANNER_PAPER_NAME_CAPACITY 32U
+static constexpr uint32_t SCANNER_DEVICE_NAME_CAPACITY = 64U;
+static constexpr uint32_t SCANNER_FIRMWARE_SHA256_CAPACITY = 65U;
+static constexpr uint32_t SCANNER_PAPER_ID_CAPACITY = 32U;
+static constexpr uint32_t SCANNER_PAPER_NAME_CAPACITY = 32U;
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,7 +36,7 @@ extern "C" {
 
 #ifdef _WIN32
 #ifdef SCANNER_CORE_SHARED
-#if defined(SCANNER_CORE_BUILD)
+#ifdef SCANNER_CORE_BUILD
 #define SCANNER_C_API __declspec(dllexport)
 #else
 #define SCANNER_C_API __declspec(dllimport)
@@ -66,14 +66,15 @@ extern "C" {
 
 typedef struct scanner_handle scanner_handle;
 
-typedef enum scanner_color_mode { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains unscoped.
+// NOLINTNEXTLINE(cppcoreguidelines-use-enum-class) -- fixed-width C ABI enum remains unscoped.
+typedef enum scanner_color_mode : uint32_t {
   SCANNER_COLOR_RGB = 0,
   SCANNER_COLOR_GRAYSCALE = 1,
   SCANNER_COLOR_BINARY = 2, /* Monochrome capture; final binary output uses scanner_output_color_mode. */
 } scanner_color_mode;
 
-typedef enum scanner_pixel_format { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains
-                                    // unscoped.
+// NOLINTNEXTLINE(cppcoreguidelines-use-enum-class) -- fixed-width C ABI enum remains unscoped.
+typedef enum scanner_pixel_format : uint32_t {
   SCANNER_PIXEL_FORMAT_GRAY8 = 0,
   SCANNER_PIXEL_FORMAT_GRAY16 = 1,
   SCANNER_PIXEL_FORMAT_RGB8 = 2,
@@ -81,11 +82,20 @@ typedef enum scanner_pixel_format { // NOLINT(cppcoreguidelines-use-enum-class) 
   SCANNER_PIXEL_FORMAT_BINARY1 = 4,
 } scanner_pixel_format;
 
-typedef enum scanner_processing_backend { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains
-                                          // unscoped.
+// Stable fixed-width IDs: auto=0, cpu=1, metal=2, vulkan=3. Backend-specific IDs are declared
+// only for backends supported by the target platform; omitted IDs remain reserved. Platform
+// support is declared by scanner_gpu_support.h and is independent from build inclusion and
+// runtime availability.
+// NOLINTNEXTLINE(cppcoreguidelines-use-enum-class) -- fixed-width C ABI enum remains unscoped.
+typedef enum scanner_processing_backend : uint32_t {
   SCANNER_PROCESSING_BACKEND_AUTO = 0,
   SCANNER_PROCESSING_BACKEND_CPU = 1,
+#if SCANNER_GPU_SUPPORTS_METAL
   SCANNER_PROCESSING_BACKEND_METAL = 2,
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+  SCANNER_PROCESSING_BACKEND_VULKAN = 3,
+#endif
 } scanner_processing_backend;
 
 // NOLINTNEXTLINE(cppcoreguidelines-use-enum-class) -- fixed-width C ABI enum remains unscoped.
@@ -99,7 +109,8 @@ typedef enum scanner_transport_backend : uint32_t {
 #endif
 } scanner_transport_backend;
 
-typedef enum scanner_scan_flag { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains unscoped.
+// NOLINTNEXTLINE(cppcoreguidelines-use-enum-class) -- fixed-width C ABI enum remains unscoped.
+typedef enum scanner_scan_flag : uint32_t {
   SCANNER_SCAN_FLAG_NONE = 0,
 } scanner_scan_flag;
 
@@ -149,23 +160,24 @@ typedef struct scanner_scan_progress {
   double fraction;
 } scanner_scan_progress;
 
-typedef enum scanner_output_color_mode { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains
-                                         // unscoped.
+// NOLINTNEXTLINE(cppcoreguidelines-use-enum-class) -- fixed-width C ABI enum remains unscoped.
+typedef enum scanner_output_color_mode : uint32_t {
   SCANNER_OUTPUT_COLOR_PRESERVE = 0,
   SCANNER_OUTPUT_COLOR_RGB = 1,
   SCANNER_OUTPUT_COLOR_GRAYSCALE = 2,
   SCANNER_OUTPUT_COLOR_BINARY = 3,
 } scanner_output_color_mode;
 
-typedef enum scanner_scale_mode { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains unscoped.
+// NOLINTNEXTLINE(cppcoreguidelines-use-enum-class) -- fixed-width C ABI enum remains unscoped.
+typedef enum scanner_scale_mode : uint32_t {
   SCANNER_SCALE_NONE = 0,
   SCANNER_SCALE_FIT = 1,
   SCANNER_SCALE_FILL = 2,
   SCANNER_SCALE_STRETCH = 3,
 } scanner_scale_mode;
 
-typedef enum scanner_output_target { // NOLINT(cppcoreguidelines-use-enum-class) -- C ABI enum remains
-                                     // unscoped.
+// NOLINTNEXTLINE(cppcoreguidelines-use-enum-class) -- fixed-width C ABI enum remains unscoped.
+typedef enum scanner_output_target : uint32_t {
   SCANNER_OUTPUT_TARGET_SOURCE = 0,
   SCANNER_OUTPUT_TARGET_PAPER = 1,
   SCANNER_OUTPUT_TARGET_CUSTOM_PIXELS = 2,
@@ -408,8 +420,7 @@ SCANNER_C_API scanner_result scanner_handle_cancel(scanner_handle* handle);
  * callers that need output-mode preservation should use scanner_postprocess_options_default().
  * @return Non-NULL process-lifetime defaults snapshot; safe to read concurrently.
  */
-// NOLINTNEXTLINE(modernize-redundant-void-arg) -- `(void)` keeps the C prototype strict.
-SCANNER_C_API const scanner_defaults* scanner_defaults_get(void);
+SCANNER_C_API const scanner_defaults* scanner_defaults_get();
 
 /**
  * @brief Returns the immutable built-in paper definitions.
@@ -466,10 +477,13 @@ SCANNER_C_API scanner_result scanner_image_process(const scanner_image_view* inp
  * @brief Queries whether an image-processing backend can execute on this host.
  * @details Thread-safe and independent of any scanner handle. `SCANNER_PROCESSING_BACKEND_AUTO`
  * reports whether an accelerated backend is compiled and available for automatic selection;
- * `SCANNER_PROCESSING_BACKEND_CPU` is always available; `SCANNER_PROCESSING_BACKEND_METAL`
- * reports runtime Metal usability and may initialize the process-wide Metal device cache.
- * The function retains no caller memory.
- * @param backend Backend selection to query; must be a valid scanner_processing_backend value.
+ * `SCANNER_PROCESSING_BACKEND_CPU` is always available; each accelerated backend declared for the
+ * target platform reports runtime usability and may initialize its process-wide device cache.
+ * A backend supported by the target platform but omitted from this build, or lacking a suitable
+ * hardware device, reports 0. A backend ID unsupported by the target platform is an invalid
+ * argument rather than a runtime-unavailable backend. Software Vulkan adapters do not count as
+ * available. The function retains no caller memory.
+ * @param backend Backend selection to query; must be a supported scanner_processing_backend value.
  * @param out_available Required caller-owned output receiving 1 when available or 0 otherwise.
  * @return Value-returned result; release with scanner_result_free(). Returns
  * SCANNER_STATUS_INVALID_ARGUMENT for NULL output or an unknown backend.
@@ -481,11 +495,13 @@ SCANNER_C_API scanner_result scanner_image_processing_backend_available(scanner_
  * @brief Applies post-processing with explicit backend selection and reports the backend used.
  * @details Same input, option, size-query, and caller-owned pixel-buffer contract as
  * scanner_image_process(). A size query computes the output shape and required bytes without
- * executing the selected backend. `requested_backend` selects CPU, Metal, or automatic fallback.
- * SCANNER_PROCESSING_BACKEND_AUTO uses an available accelerated backend when the requested
- * pipeline is supported and otherwise falls back to CPU without failing. Explicit
- * SCANNER_PROCESSING_BACKEND_METAL returns SCANNER_STATUS_NOT_SUPPORTED when Metal is not
- * compiled or available, or when the input/pipeline cannot run through that backend.
+ * executing the selected backend. `requested_backend` selects CPU, an accelerated backend
+ * declared for the target platform, or automatic selection. SCANNER_PROCESSING_BACKEND_AUTO uses
+ * an available accelerated backend when the requested pipeline is supported and otherwise falls
+ * back to CPU without failing. An explicit accelerated backend returns a structured error when
+ * that backend is unsupported, not compiled, unavailable, or cannot run the input; Vulkan
+ * failures retain stage-specific diagnostics and the native VkResult in the platform payload.
+ * Validation and execution errors are not hidden by automatic fallback.
  * `out_used_backend` is optional (NULL allowed) and is caller-owned. It is set to
  * SCANNER_PROCESSING_BACKEND_AUTO on entry and on error or a size query; on a successful copy
  * call it receives the backend that produced out_image. The function never retains input,

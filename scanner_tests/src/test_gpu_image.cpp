@@ -1,6 +1,9 @@
+#include "scanner/core/error.hpp"
+#include "scanner/core/gpu_backend_support.hpp"
 #include "scanner/core/scan_options.hpp"
 #include "scanner/core/types.hpp"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_gpu_support.h"
 #include "test_cases.hpp"
 #include "test_support.hpp"
 
@@ -20,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using namespace scanner_test;
@@ -32,6 +36,29 @@ using scanner::core::PixelFormat;
 using scanner::core::ProcessingBackend;
 
 namespace {
+
+struct GpuBackendCase {
+  ProcessingBackend backend;
+  std::string_view name;
+  bool compiled;
+};
+
+constexpr std::array gpu_backendCases{
+#if SCANNER_GPU_SUPPORTS_METAL
+  GpuBackendCase{
+    .backend = ProcessingBackend::metal,
+    .name = "metal",
+    .compiled = SCANNER_HAVE_METAL != 0,
+  },
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+  GpuBackendCase{
+    .backend = ProcessingBackend::vulkan,
+    .name = "vulkan",
+    .compiled = SCANNER_HAVE_VULKAN != 0,
+  },
+#endif
+};
 
 struct ImageParity {
   bool same_shape{false};
@@ -143,11 +170,11 @@ auto make_gpu_test_shading(const std::uint32_t channel_count) -> scanner::core::
   }
   return shading;
 }
-} // namespace
 
 // GPU coverage exercises every stage and backend-selection branch in one scenario matrix.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
-void test_gpu_image_pipeline() {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Full GPU stage/backend matrix.
+void run_gpu_image_pipeline(const GpuBackendCase& backend) {
+  const ProcessingBackend gpu_backend = backend.backend;
   using scanner::core::apply_image_pipeline;
   using scanner::core::apply_image_pipeline_with_backend;
   using scanner::core::ChannelTone;
@@ -164,11 +191,20 @@ void test_gpu_image_pipeline() {
   EXPECT_TRUE(cpu_compiled);
   EXPECT_TRUE(cpu_available);
   EXPECT_EQ(processing_backend_name(ProcessingBackend::cpu), std::string_view("cpu"));
-  EXPECT_EQ(processing_backend_name(ProcessingBackend::metal), std::string_view("metal"));
   EXPECT_EQ(processing_backend_name(ProcessingBackend::automatic), std::string_view("auto"));
-
-  const auto [metal_compiled, metal_available] = processing_backend_info(ProcessingBackend::metal);
-  EXPECT_FALSE(metal_available && !metal_compiled);
+  EXPECT_EQ(processing_backend_name(gpu_backend), backend.name);
+  const auto [gpu_compiled, gpu_available] = processing_backend_info(gpu_backend);
+  EXPECT_EQ(gpu_compiled, backend.compiled);
+  EXPECT_FALSE(gpu_available && !gpu_compiled);
+  const auto [automatic_compiled, automatic_available] =
+    processing_backend_info(ProcessingBackend::automatic);
+  EXPECT_TRUE(!automatic_available || automatic_compiled);
+  if (gpu_compiled) {
+    EXPECT_TRUE(automatic_compiled);
+  }
+  if (gpu_available) {
+    EXPECT_TRUE(automatic_available);
+  }
   const auto inputs = std::array{
     make_gpu_test_image(33, 25, PixelFormat::rgb8),
     make_gpu_test_image(33, 25, PixelFormat::rgb16),
@@ -296,11 +332,11 @@ void test_gpu_image_pipeline() {
       EXPECT_EQ(automatic->backend_used, ProcessingBackend::cpu);
       EXPECT_EQ(compare_images(*cpu, automatic->image).max_difference, std::size_t{0});
     }
-    auto const metal = apply_image_pipeline_with_backend(input, options, ProcessingBackend::metal);
-    EXPECT_ERROR(metal, SCANNER_STATUS_NOT_SUPPORTED);
+    auto const gpu_result = apply_image_pipeline_with_backend(input, options, gpu_backend);
+    EXPECT_ERROR(gpu_result, SCANNER_STATUS_NOT_SUPPORTED);
   };
 
-  if (!metal_available) {
+  if (!gpu_available) {
     verify_cpu_fallback(inputs.at(0), color);
     auto binary = scanner::core::make_image(7, 5, PixelFormat::binary1);
     EXPECT_OK(binary);
@@ -315,112 +351,111 @@ void test_gpu_image_pipeline() {
     return;
   }
 
-  const auto verify_metal = [&](const Image& input,
-                                const PipelineOptions& options,
-                                const std::size_t tolerance,
-                                const std::string_view label,
-                                const std::source_location& location =
-                                  std::source_location::current()) -> void {
+  const auto verify_gpu = [&](const Image& input,
+                              const PipelineOptions& options,
+                              const std::size_t tolerance,
+                              const std::string_view label,
+                              const std::source_location& location =
+                                std::source_location::current()) -> void {
     const auto cpu = apply_image_pipeline(input, options);
     EXPECT_OK(cpu);
-    const auto metal = apply_image_pipeline_with_backend(input, options, ProcessingBackend::metal);
-    EXPECT_OK(metal);
-    if (cpu && metal) {
-      EXPECT_EQ(metal->backend_used, ProcessingBackend::metal);
-      expect_image_parity(*cpu, metal->image, tolerance, label, location);
+    const auto gpu_result = apply_image_pipeline_with_backend(input, options, gpu_backend);
+    EXPECT_OK(gpu_result);
+    if (cpu && gpu_result) {
+      EXPECT_EQ(gpu_result->backend_used, gpu_backend);
+      expect_image_parity(*cpu, gpu_result->image, tolerance, label, location);
     }
     const auto automatic = apply_image_pipeline_with_backend(input, options, ProcessingBackend::automatic);
     EXPECT_OK(automatic);
     if (automatic) {
-      EXPECT_EQ(automatic->backend_used, ProcessingBackend::metal);
+      EXPECT_EQ(automatic->backend_used, gpu_backend);
       if (cpu) {
         expect_image_parity(*cpu, automatic->image, tolerance, label, location);
       }
     }
   };
 
-  verify_metal(inputs.at(0), calibration, 1, "rgb8 calibration and shading");
-  verify_metal(inputs.at(1), calibration, 1, "rgb16 calibration and shading");
-  verify_metal(inputs.at(2), gray_calibration, 1, "gray8 calibration and shading");
-  verify_metal(inputs.at(3), gray_calibration, 1, "gray16 calibration and shading");
+  verify_gpu(inputs.at(0), calibration, 1, "rgb8 calibration and shading");
+  verify_gpu(inputs.at(1), calibration, 1, "rgb16 calibration and shading");
+  verify_gpu(inputs.at(2), gray_calibration, 1, "gray8 calibration and shading");
+  verify_gpu(inputs.at(3), gray_calibration, 1, "gray16 calibration and shading");
 
-  verify_metal(inputs.at(0), descreen_only, 1, "rgb8 descreen");
-  verify_metal(inputs.at(0), dust_only, 1, "rgb8 dust removal");
+  verify_gpu(inputs.at(0), descreen_only, 1, "rgb8 descreen");
+  verify_gpu(inputs.at(0), dust_only, 1, "rgb8 dust removal");
 
-  verify_metal(inputs.at(0), geometry, 1, "rgb8 fill resize");
-  verify_metal(inputs.at(1), geometry_fit, 1, "rgb16 fit resize");
-  verify_metal(inputs.at(2), geometry_stretch, 1, "gray8 stretch resize");
-  verify_metal(inputs.at(3), cropped_only, 0, "gray16 crop copy");
+  verify_gpu(inputs.at(0), geometry, 1, "rgb8 fill resize");
+  verify_gpu(inputs.at(1), geometry_fit, 1, "rgb16 fit resize");
+  verify_gpu(inputs.at(2), geometry_stretch, 1, "gray8 stretch resize");
+  verify_gpu(inputs.at(3), cropped_only, 0, "gray16 crop copy");
 
-  verify_metal(inputs.at(0), color, 4, "rgb8 color and tone");
-  verify_metal(inputs.at(1), color, 16, "rgb16 color and tone");
-  verify_metal(inputs.at(2), gray_color, 4, "gray8 tone and adjustments");
-  verify_metal(inputs.at(3), gray_color, 16, "gray16 tone and adjustments");
+  verify_gpu(inputs.at(0), color, 4, "rgb8 color and tone");
+  verify_gpu(inputs.at(1), color, 16, "rgb16 color and tone");
+  verify_gpu(inputs.at(2), gray_color, 4, "gray8 tone and adjustments");
+  verify_gpu(inputs.at(3), gray_color, 16, "gray16 tone and adjustments");
 
   // A 1-LSB float rounding difference before dust removal can cross its threshold and
   // legitimately change the local median blend by up to 16 levels in the combined pipeline.
-  verify_metal(inputs.at(0), enhancements, 16, "rgb8 enhancement filters");
-  verify_metal(inputs.at(1), enhancements, 4, "rgb16 enhancement filters");
-  verify_metal(inputs.at(2), enhancements, 2, "gray8 enhancement filters");
-  verify_metal(inputs.at(3), enhancements, 2, "gray16 enhancement filters");
+  verify_gpu(inputs.at(0), enhancements, 16, "rgb8 enhancement filters");
+  verify_gpu(inputs.at(1), enhancements, 4, "rgb16 enhancement filters");
+  verify_gpu(inputs.at(2), enhancements, 2, "gray8 enhancement filters");
+  verify_gpu(inputs.at(3), enhancements, 2, "gray16 enhancement filters");
 
-  verify_metal(inputs.at(0), background_normalization, 2, "rgb8 background normalization");
-  verify_metal(inputs.at(1), background_normalization, 8, "rgb16 background normalization");
-  verify_metal(inputs.at(2), background_normalization, 2, "gray8 background normalization");
-  verify_metal(inputs.at(3), background_normalization, 8, "gray16 background normalization");
-  verify_metal(inputs.at(0), background_and_auto, 4, "rgb8 background normalization and auto exposure");
-  verify_metal(inputs.at(1), background_and_auto, 16, "rgb16 background normalization and auto exposure");
+  verify_gpu(inputs.at(0), background_normalization, 2, "rgb8 background normalization");
+  verify_gpu(inputs.at(1), background_normalization, 8, "rgb16 background normalization");
+  verify_gpu(inputs.at(2), background_normalization, 2, "gray8 background normalization");
+  verify_gpu(inputs.at(3), background_normalization, 8, "gray16 background normalization");
+  verify_gpu(inputs.at(0), background_and_auto, 4, "rgb8 background normalization and auto exposure");
+  verify_gpu(inputs.at(1), background_and_auto, 16, "rgb16 background normalization and auto exposure");
 
-  verify_metal(inputs.at(0), sharpen, 4, "rgb8 unsharp");
-  verify_metal(inputs.at(1), sharpen, 16, "rgb16 unsharp");
-  verify_metal(inputs.at(2), sharpen, 4, "gray8 unsharp");
-  verify_metal(inputs.at(3), sharpen, 16, "gray16 unsharp");
-  verify_metal(inputs.at(0), sharpen_k7, 4, "rgb8 unsharp k7");
-  verify_metal(inputs.at(1), sharpen_k7, 16, "rgb16 unsharp k7");
-  verify_metal(inputs.at(2), sharpen_k7, 4, "gray8 unsharp k7");
-  verify_metal(inputs.at(3), sharpen_k7, 16, "gray16 unsharp k7");
-  verify_metal(inputs.at(0), sharpen_generic, 4, "rgb8 unsharp generic kernel");
-  verify_metal(inputs.at(1), sharpen_generic, 16, "rgb16 unsharp generic kernel");
+  verify_gpu(inputs.at(0), sharpen, 4, "rgb8 unsharp");
+  verify_gpu(inputs.at(1), sharpen, 16, "rgb16 unsharp");
+  verify_gpu(inputs.at(2), sharpen, 4, "gray8 unsharp");
+  verify_gpu(inputs.at(3), sharpen, 16, "gray16 unsharp");
+  verify_gpu(inputs.at(0), sharpen_k7, 4, "rgb8 unsharp k7");
+  verify_gpu(inputs.at(1), sharpen_k7, 16, "rgb16 unsharp k7");
+  verify_gpu(inputs.at(2), sharpen_k7, 4, "gray8 unsharp k7");
+  verify_gpu(inputs.at(3), sharpen_k7, 16, "gray16 unsharp k7");
+  verify_gpu(inputs.at(0), sharpen_generic, 4, "rgb8 unsharp generic kernel");
+  verify_gpu(inputs.at(1), sharpen_generic, 16, "rgb16 unsharp generic kernel");
 
   const auto edge_rgb8 = make_gpu_test_image(1, 1, PixelFormat::rgb8);
   const auto edge_rgb16 = make_gpu_test_image(2, 3, PixelFormat::rgb16);
   const auto edge_gray8 = make_gpu_test_image(1, 4, PixelFormat::gray8);
   const auto edge_gray16 = make_gpu_test_image(4, 1, PixelFormat::gray16);
-  verify_metal(edge_rgb8, enhancements, 16, "1x1 rgb8 enhancement boundaries");
-  verify_metal(edge_rgb16, enhancements, 16, "2x3 rgb16 enhancement boundaries");
-  verify_metal(edge_gray8, enhancements, 4, "1x4 gray8 enhancement boundaries");
-  verify_metal(edge_gray16, enhancements, 16, "4x1 gray16 enhancement boundaries");
-  verify_metal(edge_rgb8, sharpen_k7, 4, "1x1 rgb8 unsharp k7");
-  verify_metal(edge_rgb16, sharpen_k7, 16, "2x3 rgb16 unsharp k7");
-  verify_metal(edge_gray8, sharpen_generic, 4, "1x4 gray8 unsharp generic kernel");
-  verify_metal(edge_gray16, sharpen_generic, 16, "4x1 gray16 unsharp generic kernel");
+  verify_gpu(edge_rgb8, enhancements, 16, "1x1 rgb8 enhancement boundaries");
+  verify_gpu(edge_rgb16, enhancements, 16, "2x3 rgb16 enhancement boundaries");
+  verify_gpu(edge_gray8, enhancements, 4, "1x4 gray8 enhancement boundaries");
+  verify_gpu(edge_gray16, enhancements, 16, "4x1 gray16 enhancement boundaries");
+  verify_gpu(edge_rgb8, sharpen_k7, 4, "1x1 rgb8 unsharp k7");
+  verify_gpu(edge_rgb16, sharpen_k7, 16, "2x3 rgb16 unsharp k7");
+  verify_gpu(edge_gray8, sharpen_generic, 4, "1x4 gray8 unsharp generic kernel");
+  verify_gpu(edge_gray16, sharpen_generic, 16, "4x1 gray16 unsharp generic kernel");
 
-  verify_metal(inputs.at(0), grayscale, 0, "rgb8 grayscale");
-  verify_metal(inputs.at(1), grayscale, 0, "rgb16 grayscale");
-  verify_metal(inputs.at(0), ordered_binary, 0, "rgb8 ordered binary");
-  verify_metal(inputs.at(1), ordered_binary, 0, "rgb16 ordered binary");
-  verify_metal(inputs.at(2), floyd_binary, 0, "gray8 Floyd-Steinberg binary");
-  verify_metal(inputs.at(3), floyd_binary, 0, "gray16 Floyd-Steinberg binary");
+  verify_gpu(inputs.at(0), grayscale, 0, "rgb8 grayscale");
+  verify_gpu(inputs.at(1), grayscale, 0, "rgb16 grayscale");
+  verify_gpu(inputs.at(0), ordered_binary, 0, "rgb8 ordered binary");
+  verify_gpu(inputs.at(1), ordered_binary, 0, "rgb16 ordered binary");
+  verify_gpu(inputs.at(2), floyd_binary, 0, "gray8 Floyd-Steinberg binary");
+  verify_gpu(inputs.at(3), floyd_binary, 0, "gray16 Floyd-Steinberg binary");
 
-  auto deterministic_first = apply_image_pipeline_with_backend(inputs.at(1), color, ProcessingBackend::metal);
-  auto deterministic_second =
-    apply_image_pipeline_with_backend(inputs.at(1), color, ProcessingBackend::metal);
+  auto deterministic_first = apply_image_pipeline_with_backend(inputs.at(1), color, gpu_backend);
+  auto deterministic_second = apply_image_pipeline_with_backend(inputs.at(1), color, gpu_backend);
   EXPECT_OK(deterministic_first);
   EXPECT_OK(deterministic_second);
   if (deterministic_first && deterministic_second) {
-    expect_image_parity(deterministic_first->image, deterministic_second->image, 0, "Metal determinism");
+    expect_image_parity(deterministic_first->image, deterministic_second->image, 0, "GPU determinism");
   }
 
   PipelineOptions missing_white;
   missing_white.dark_levels = std::vector<std::uint16_t>{0, 0, 0};
-  EXPECT_ERROR(apply_image_pipeline_with_backend(inputs.at(0), missing_white, ProcessingBackend::metal),
+  EXPECT_ERROR(apply_image_pipeline_with_backend(inputs.at(0), missing_white, gpu_backend),
                SCANNER_STATUS_INVALID_ARGUMENT);
 
   auto binary_input = scanner::core::make_image(9, 5, PixelFormat::binary1);
   EXPECT_OK(binary_input);
   if (binary_input) {
     test_at(binary_input->row(0), 0) = make_byte(0xA0);
-    EXPECT_ERROR(apply_image_pipeline_with_backend(*binary_input, {}, ProcessingBackend::metal),
+    EXPECT_ERROR(apply_image_pipeline_with_backend(*binary_input, {}, gpu_backend),
                  SCANNER_STATUS_NOT_SUPPORTED);
     auto automatic = apply_image_pipeline_with_backend(*binary_input, {}, ProcessingBackend::automatic);
     EXPECT_OK(automatic);
@@ -439,6 +474,91 @@ void test_gpu_image_pipeline() {
     cmsCloseProfile(srgb_profile);
     PipelineOptions icc;
     icc.icc_profile = std::move(icc_bytes);
-    verify_metal(inputs.at(0), icc, 0, "rgb8 ICC download/apply/upload");
+    verify_gpu(inputs.at(0), icc, 0, "rgb8 ICC download/apply/upload");
+  }
+}
+
+void run_gpu_image_large_dispatch(const GpuBackendCase& backend) {
+  using scanner::core::apply_image_pipeline;
+  using scanner::core::apply_image_pipeline_with_backend;
+
+  const ProcessingBackend gpu_backend = backend.backend;
+  const auto [compiled, available] = scanner::core::processing_backend_info(gpu_backend);
+  EXPECT_EQ(compiled, backend.compiled);
+  EXPECT_TRUE(!available || compiled);
+  if (!available) {
+    return;
+  }
+
+  constexpr std::uint32_t width = 2480U;
+  constexpr std::uint32_t height = 3508U;
+  const auto input = make_gpu_test_image(width, height, PixelFormat::rgb16);
+  if (input.pixels.empty()) {
+    return;
+  }
+  PipelineOptions grayscale;
+  grayscale.output_color_mode = ColorMode::grayscale;
+
+  const auto cpu = apply_image_pipeline(input, grayscale);
+  EXPECT_OK(cpu);
+  const auto gpu = apply_image_pipeline_with_backend(input, grayscale, gpu_backend);
+  EXPECT_OK(gpu);
+  if (!cpu || !gpu) {
+    return;
+  }
+  EXPECT_EQ(gpu->backend_used, gpu_backend);
+  EXPECT_EQ(gpu->image.width, width);
+  EXPECT_EQ(gpu->image.height, height);
+  EXPECT_EQ(gpu->image.format, PixelFormat::gray16);
+  expect_image_parity(*cpu, gpu->image, 0, "A4 300 DPI RGB16 grayscale dispatch");
+}
+
+void test_invalid_processing_backend_ids() {
+  using scanner::core::AllowedValuesPayload;
+  using scanner::core::apply_image_pipeline_with_backend;
+
+  const auto input = make_gpu_test_image(2, 2, PixelFormat::rgb8);
+  EXPECT_FALSE(input.pixels.empty());
+  constexpr auto expected_ids = scanner::core::supported_processing_backend_ids();
+  const auto verify_invalid = [&](const std::uint32_t raw) -> void {
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- Intentional invalid ABI value.
+    const auto requested = static_cast<ProcessingBackend>(raw);
+    auto result = apply_image_pipeline_with_backend(input, {}, requested);
+    EXPECT_FALSE(result.has_value());
+    if (!result) {
+      EXPECT_EQ(result.error().status, SCANNER_STATUS_INVALID_ARGUMENT);
+      EXPECT_EQ(result.error().id, SCANNER_DIAGNOSTIC_UNKNOWN_PROCESSING_BACKEND);
+      const auto* const payload = std::get_if<AllowedValuesPayload>(&result.error().payload);
+      EXPECT_TRUE(payload != nullptr);
+      if (payload != nullptr) {
+        EXPECT_EQ(payload->value, static_cast<std::int64_t>(raw));
+        EXPECT_TRUE(std::ranges::equal(payload->values, expected_ids));
+      }
+    }
+    const auto [compiled, available] = scanner::core::processing_backend_info(requested);
+    EXPECT_FALSE(compiled);
+    EXPECT_FALSE(available);
+  };
+
+  verify_invalid(99U);
+#if SCANNER_GPU_SUPPORTS_METAL && !SCANNER_GPU_SUPPORTS_VULKAN
+  verify_invalid(3U);
+#elif SCANNER_GPU_SUPPORTS_VULKAN && !SCANNER_GPU_SUPPORTS_METAL
+  verify_invalid(2U);
+#endif
+}
+
+} // namespace
+
+void test_gpu_image_pipeline() {
+  for (const auto& backend : gpu_backendCases) {
+    run_gpu_image_pipeline(backend);
+  }
+  test_invalid_processing_backend_ids();
+}
+
+void test_gpu_image_large_dispatch() {
+  for (const auto& backend : gpu_backendCases) {
+    run_gpu_image_large_dispatch(backend);
   }
 }

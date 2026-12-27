@@ -54,7 +54,7 @@
         "VCPKG_TARGET_TRIPLET": "arm64-osx",
         "VCPKG_HOST_TRIPLET": "arm64-osx",
         "VCPKG_MANIFEST_FEATURES": "gpu-shaders",
-        "SCANNER_GPU_METAL": "ON"
+        "SCANNER_ENABLE_METAL": "ON"
       }
     },
     {
@@ -72,7 +72,7 @@
         "VCPKG_TARGET_TRIPLET": "x64-osx",
         "VCPKG_HOST_TRIPLET": "x64-osx",
         "VCPKG_MANIFEST_FEATURES": "gpu-shaders",
-        "SCANNER_GPU_METAL": "ON"
+        "SCANNER_ENABLE_METAL": "ON"
       }
     },
     {
@@ -119,7 +119,9 @@
       "cacheVariables": {
         "CMAKE_C_COMPILER": "gcc",
         "CMAKE_CXX_COMPILER": "g++",
-        "VCPKG_TARGET_TRIPLET": "x64-linux"
+        "VCPKG_TARGET_TRIPLET": "x64-linux",
+        "VCPKG_MANIFEST_FEATURES": "gpu-vulkan",
+        "SCANNER_ENABLE_VULKAN": "ON"
       }
     },
     {
@@ -134,7 +136,9 @@
       "cacheVariables": {
         "CMAKE_C_COMPILER": "clang-cl.exe",
         "CMAKE_CXX_COMPILER": "clang-cl.exe",
-        "VCPKG_TARGET_TRIPLET": "x64-windows"
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_MANIFEST_FEATURES": "gpu-vulkan",
+        "SCANNER_ENABLE_VULKAN": "ON"
       }
     },
     {

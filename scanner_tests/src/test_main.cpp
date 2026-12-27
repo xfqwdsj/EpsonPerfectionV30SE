@@ -13,6 +13,9 @@ auto main(const int argc, char* const* argv) -> int {
     if (const int fixture_result = run_paper_fixture_command(argc, argv); fixture_result >= 0) {
       return fixture_result;
     }
+#else
+    (void)argc;
+    (void)argv;
 #endif
     test_transport_registry_contract();
     (void)scanner_mock_install_transport_backend();
@@ -32,6 +35,7 @@ auto main(const int argc, char* const* argv) -> int {
     test_image_background_normalization();
     test_image_geometry();
     test_gpu_image_pipeline();
+    test_gpu_image_large_dispatch();
     test_c_api_image_processing();
     test_c_api();
     test_c_api_diagnostics();

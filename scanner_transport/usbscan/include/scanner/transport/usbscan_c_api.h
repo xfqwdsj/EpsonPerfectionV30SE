@@ -3,7 +3,7 @@
 
 #include "scanner/scanner_diagnostics.h"
 
-// Fixed C ABI buffer capacity; C headers cannot use constexpr declarations.
+// Fixed C ABI buffer capacity.
 // NOLINTNEXTLINE(cppcoreguidelines-macro-to-enum,modernize-macro-to-enum,cppcoreguidelines-macro-usage)
 #define SCANNER_USBSCAN_STRING_CAPACITY 64U
 

@@ -33,6 +33,10 @@ target_include_directories(scanner_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/scanner_cli/src
 )
 scanner_apply_transport_build_definitions(scanner_tests)
+scanner_apply_gpu_build_definitions(scanner_tests)
+target_compile_definitions(scanner_tests PRIVATE
+    SCANNER_HAVE_CLI_COMMON=$<BOOL:${SCANNER_BUILD_CLI}>
+)
 if (SCANNER_HAVE_LIBUSB)
     target_link_libraries(scanner_tests PRIVATE scanner_transport_libusb)
 endif()
@@ -42,13 +46,12 @@ endif()
 if (SCANNER_BUILD_CLI)
     target_link_libraries(scanner_tests PRIVATE scanner_cli_common)
     target_include_directories(scanner_tests PRIVATE ${CMAKE_SOURCE_DIR}/scanner_cli/include)
-    target_compile_definitions(scanner_tests PRIVATE SCANNER_HAVE_CLI_COMMON=1)
 endif()
 target_link_libraries(scanner_tests PRIVATE scanner_warnings)
 target_compile_features(scanner_tests PRIVATE cxx_std_23)
 add_test(NAME scanner_tests COMMAND scanner_tests)
 
-if (APPLE)
+if (SCANNER_TARGET_MACOS)
     find_program(SCANNER_XCRUN_EXECUTABLE xcrun)
     if (SCANNER_XCRUN_EXECUTABLE)
         add_test(
@@ -68,11 +71,15 @@ if (SCANNER_BUILD_CLI)
                 "-DSCANNER_HAVE_MOCK=${SCANNER_HAVE_MOCK}"
                 "-DSCANNER_HAVE_LIBUSB=${SCANNER_HAVE_LIBUSB}"
                 "-DSCANNER_HAVE_USBSCAN=${SCANNER_HAVE_USBSCAN}"
+                "-DSCANNER_GPU_SUPPORTS_METAL=${SCANNER_GPU_SUPPORTS_METAL}"
+                "-DSCANNER_GPU_SUPPORTS_VULKAN=${SCANNER_GPU_SUPPORTS_VULKAN}"
+                "-DSCANNER_HAVE_METAL=${SCANNER_HAVE_METAL}"
+                "-DSCANNER_HAVE_VULKAN=${SCANNER_HAVE_VULKAN}"
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_cli_contract.cmake
     )
 endif()
 
-if (APPLE AND SCANNER_BUILD_CLI AND SCANNER_XCRUN_EXECUTABLE)
+if (SCANNER_TARGET_MACOS AND SCANNER_BUILD_CLI AND SCANNER_XCRUN_EXECUTABLE)
     add_test(
         NAME scanner_paper_swift_interop
         COMMAND ${CMAKE_COMMAND}

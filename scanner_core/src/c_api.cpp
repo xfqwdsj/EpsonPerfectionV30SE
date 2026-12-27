@@ -5,6 +5,7 @@
 #include "scanner/core/backend_registry.hpp"
 #include "scanner/core/configuration_defaults.hpp"
 #include "scanner/core/error.hpp"
+#include "scanner/core/gpu_backend_support.hpp"
 #include "scanner/core/image.hpp"
 #include "scanner/core/image_gpu.hpp"
 #include "scanner/core/image_pipeline.hpp"
@@ -14,6 +15,7 @@
 #include "scanner/core/types.hpp"
 #include "scanner/core/v30se_driver.hpp"
 #include "scanner/scanner_diagnostics.h"
+#include "scanner/scanner_gpu_support.h"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +39,7 @@
 
 namespace {
 
+using scanner::core::make_allowed_values_error;
 using scanner::core::make_c_error;
 using scanner::core::make_c_result;
 using scanner::core::make_c_success;
@@ -258,8 +261,14 @@ void fill_image_view(const scanner::core::Image& image,
     return SCANNER_PROCESSING_BACKEND_AUTO;
   case ProcessingBackend::cpu:
     return SCANNER_PROCESSING_BACKEND_CPU;
+#if SCANNER_GPU_SUPPORTS_METAL
   case ProcessingBackend::metal:
     return SCANNER_PROCESSING_BACKEND_METAL;
+#endif
+#if SCANNER_GPU_SUPPORTS_VULKAN
+  case ProcessingBackend::vulkan:
+    return SCANNER_PROCESSING_BACKEND_VULKAN;
+#endif
   }
   return SCANNER_PROCESSING_BACKEND_AUTO;
 }
@@ -646,20 +655,13 @@ void fill_image_view_shape(const scanner::core::ImageSize size,
 [[nodiscard]] auto
 processing_backend_from_c(const std::underlying_type_t<scanner_processing_backend> raw_backend)
   -> scanner::core::Result<scanner::core::ProcessingBackend> {
-  using scanner::core::ProcessingBackend;
-  switch (raw_backend) {
-  case std::to_underlying(SCANNER_PROCESSING_BACKEND_AUTO):
-    return ProcessingBackend::automatic;
-  case std::to_underlying(SCANNER_PROCESSING_BACKEND_CPU):
-    return ProcessingBackend::cpu;
-  case std::to_underlying(SCANNER_PROCESSING_BACKEND_METAL):
-    return ProcessingBackend::metal;
-  default:
-    break;
+  if (const auto backend = scanner::core::supported_processing_backend_from_id(raw_backend)) {
+    return *backend;
   }
-  return std::unexpected(make_range_error(SCANNER_STATUS_INVALID_ARGUMENT,
-                                          SCANNER_DIAGNOSTIC_UNKNOWN_PROCESSING_BACKEND,
-                                          static_cast<double>(raw_backend)));
+  return std::unexpected(make_allowed_values_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                                   SCANNER_DIAGNOSTIC_UNKNOWN_PROCESSING_BACKEND,
+                                                   static_cast<std::int64_t>(raw_backend),
+                                                   scanner::core::supported_processing_backend_ids()));
 }
 
 [[nodiscard]] auto run_image_process(const scanner_image_view* input,
@@ -770,11 +772,10 @@ SCANNER_C_API auto scanner_handle_create(const int backend_kind,
     *out_handle = nullptr;
     if (backend_kind < 0 ||
         !scanner::core::is_supported_transport_backend_id(static_cast<std::uint32_t>(backend_kind))) {
-      return make_c_result(
-        scanner::core::make_allowed_values_error(SCANNER_STATUS_INVALID_ARGUMENT,
-                                                 SCANNER_DIAGNOSTIC_INVALID_BACKEND_KIND,
-                                                 static_cast<std::int64_t>(backend_kind),
-                                                 scanner::core::supported_transport_backend_ids()));
+      return make_c_result(make_allowed_values_error(SCANNER_STATUS_INVALID_ARGUMENT,
+                                                     SCANNER_DIAGNOSTIC_INVALID_BACKEND_KIND,
+                                                     static_cast<std::int64_t>(backend_kind),
+                                                     scanner::core::supported_transport_backend_ids()));
     }
     const auto backend = static_cast<scanner_transport_backend>(backend_kind);
     const auto factory = scanner::core::registered_transport_factory(backend);

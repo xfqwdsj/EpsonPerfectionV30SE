@@ -20,6 +20,28 @@
           "host": true
         }
       ]
+    },
+    "gpu-vulkan": {
+      "description": "Build the Vulkan GPU post-processing backend on Windows and Linux",
+      "dependencies": [
+        {
+          "name": "shader-slang",
+          "host": true
+        },
+        {
+          "name": "vulkan",
+          "platform": "windows | linux"
+        }
+      ]
+    },
+    "gpu-vulkan-validation": {
+      "description": "Install Vulkan validation layers for development and runtime validation tests",
+      "dependencies": [
+        {
+          "name": "vulkan-validationlayers",
+          "platform": "windows | linux"
+        }
+      ]
     }
   }
 }

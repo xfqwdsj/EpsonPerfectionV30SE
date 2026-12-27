@@ -30,6 +30,7 @@ target_include_directories(scanner_image_gpu
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/vulkan
 )
 target_link_libraries(scanner_image_gpu
     PUBLIC scanner_image
@@ -42,12 +43,9 @@ set_target_properties(scanner_image_gpu PROPERTIES
     CXX_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
 )
+scanner_apply_gpu_build_definitions(scanner_image_gpu)
 
-if(SCANNER_GPU_METAL)
-    if(NOT APPLE)
-        message(FATAL_ERROR "SCANNER_GPU_METAL requires an Apple platform")
-    endif()
-
+if(SCANNER_HAVE_METAL)
     find_program(SLANGC_EXECUTABLE NAMES slangc REQUIRED)
     find_program(XCRUN_EXECUTABLE NAMES xcrun REQUIRED)
     find_library(METAL_FRAMEWORK Metal REQUIRED)
@@ -66,6 +64,7 @@ if(SCANNER_GPU_METAL)
             "-DSLANGC=${SLANGC_EXECUTABLE}"
             "-DXCRUN=${XCRUN_EXECUTABLE}"
             "-DSHADER_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/gpu/shaders/image_pipeline.slang"
+            "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel_manifest.def"
             "-DOUTPUT_DIR=${SCANNER_METAL_GENERATED_DIR}"
             "-DOUTPUT_METALLIB=${SCANNER_METAL_METALLIB}"
             "-DDEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
@@ -77,6 +76,7 @@ if(SCANNER_GPU_METAL)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/gpu/metal/embed_metallib.cmake"
         DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/gpu/shaders/image_pipeline.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel_manifest.def"
             "${CMAKE_CURRENT_SOURCE_DIR}/gpu/metal/build_shader.cmake"
             "${CMAKE_CURRENT_SOURCE_DIR}/gpu/metal/embed_metallib.cmake"
         COMMENT "Compiling Slang shaders for Metal"
@@ -87,7 +87,6 @@ if(SCANNER_GPU_METAL)
         gpu/metal/metal_backend.mm
         "${SCANNER_METAL_EMBEDDED_SOURCE}"
     )
-    target_compile_definitions(scanner_image_gpu PRIVATE SCANNER_GPU_METAL=1)
     set_source_files_properties(gpu/metal/metal_backend.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
@@ -95,4 +94,36 @@ if(SCANNER_GPU_METAL)
         "${METAL_FRAMEWORK}"
         "${FOUNDATION_FRAMEWORK}"
     )
+endif()
+
+if(SCANNER_HAVE_VULKAN)
+    find_package(Vulkan REQUIRED)
+    find_program(SLANGC_EXECUTABLE NAMES slangc REQUIRED)
+
+    set(SCANNER_VULKAN_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/gpu_vulkan")
+    set(SCANNER_VULKAN_GENERATED_SOURCE "${SCANNER_VULKAN_GENERATED_DIR}/vulkan_shaders.cpp")
+
+    add_custom_command(
+        OUTPUT "${SCANNER_VULKAN_GENERATED_SOURCE}"
+        COMMAND
+            "${CMAKE_COMMAND}"
+            "-DSLANGC=${SLANGC_EXECUTABLE}"
+            "-DSHADER_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/gpu/shaders/image_pipeline.slang"
+            "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel_manifest.def"
+            "-DOUTPUT_SOURCE=${SCANNER_VULKAN_GENERATED_SOURCE}"
+            "-DOUTPUT_DIR=${SCANNER_VULKAN_GENERATED_DIR}/generated"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/gpu/vulkan/build_vulkan_shaders.cmake"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/gpu/shaders/image_pipeline.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel_manifest.def"
+            "${CMAKE_CURRENT_SOURCE_DIR}/gpu/vulkan/build_vulkan_shaders.cmake"
+        COMMENT "Compiling Slang shaders and reflection metadata for Vulkan"
+        VERBATIM
+    )
+
+    target_sources(scanner_image_gpu PRIVATE
+        gpu/vulkan/vulkan_backend.cpp
+        "${SCANNER_VULKAN_GENERATED_SOURCE}"
+    )
+    target_link_libraries(scanner_image_gpu PRIVATE Vulkan::Vulkan)
 endif()
